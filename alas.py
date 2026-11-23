@@ -438,6 +438,7 @@ class AzurLaneAutoScript:
 
             # 清除 device 缓存，下次访问时重新建立连接
             if 'device' in self.__dict__:
+                self.device.release_resource()
                 del_cached_property(self, 'device')
             # 重启成功即刻归零：主循环只在任务完整成功时归零、'recoverable' 路径不归，
             # 而本函数超限即放弃，不归零会让自动重启累计 3 次离线后永久停摆。
@@ -733,6 +734,7 @@ class AzurLaneAutoScript:
             ):
                 logger.info('[Alas] 长时间等待后模拟器启动完成')
                 if 'device' in self.__dict__:
+                    self.device.release_resource()
                     del_cached_property(self, 'device')
                 return True
 
@@ -2275,6 +2277,7 @@ class AzurLaneAutoScript:
                     except Exception as e:
                         logger.warning(f'[Alas] 等待期间关闭模拟器失败，继续等待: {e}')
                     if 'device' in self.__dict__:
+                        self.device.release_resource()
                         del_cached_property(self, 'device')
                     if not self.wait_until(task.next_run):
                         del_cached_property(self, 'config')
