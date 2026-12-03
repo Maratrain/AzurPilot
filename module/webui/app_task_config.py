@@ -699,6 +699,17 @@ class TaskConfigMixin(WebUIMixinBase):
                 config_updater.write_file(config_name, config)
                 self._invalidate_config_search_cache()
 
+                # 统一活动一键同步：用户修改 UnifiedEvent 保存后，同步到所有标准活动任务
+                if "EventGeneral.EventGeneral.UnifiedEvent" in modified:
+                    try:
+                        if config_updater.sync_unified_event(config):
+                            config_updater.write_file(config_name, config)
+                            logger.info(
+                                f"[WebUI-任务配置] 统一活动一键同步完成 {filepath_config(config_name)}"
+                            )
+                    except Exception:
+                        logger.exception("[WebUI-任务配置] 统一活动一键同步失败")
+
                 # 用户重新启用任务时，清除该任务的失败保护记录
                 for k, v in modified.items():
                     if k.endswith('.Scheduler.Enable') and v is True:

@@ -65,11 +65,25 @@ ARCHIVES_PREFIX = {
 MAINS = ['Main', 'Main2', 'Main3']
 EVENTS = ['Event', 'Event2', 'Event3', 'EventA', 'EventB', 'EventC', 'EventD', 'EventSp']
 GEMS_FARMINGS = ['GemsFarming', 'ThreeOilLowCost']
+# 根据关卡名在主线与所选活动之间切换的任务。
+MIXED_CAMPAIGNS = GEMS_FARMINGS + ['OperationHandover']
 RAIDS = ['Raid', 'RaidDaily', 'RaidScuttle']
 WAR_ARCHIVES = ['WarArchives']
 COALITIONS = ['Coalition', 'CoalitionSp', 'CoalitionScuttle']
 MARITIME_ESCORTS = ['MaritimeEscort']
 HOSPITAL = ['Hospital', 'HospitalEvent']
+UNIFIED_EVENT_PATH = 'EventGeneral.EventGeneral.UnifiedEvent'
+UNIFIED_EVENT_TASKS = EVENTS + MIXED_CAMPAIGNS
+
+
+def unified_event_options(data, args):
+    """按实例包名读取活动通用设置「统一活动」的候选列表。"""
+    server = to_server(deep_get(data, 'Alas.Emulator.PackageName', 'cn'))
+    candidates = deep_get(args, f'{UNIFIED_EVENT_PATH}.option_{server}')
+    if isinstance(candidates, list):
+        return candidates
+    fallback = deep_get(args, f'{UNIFIED_EVENT_PATH}.option')
+    return fallback if isinstance(fallback, list) else []
 
 
 class Event:
@@ -396,6 +410,8 @@ class ConfigGenerator:
         for event in sorted(self.event):
             name = events.get(event.directory, event.directory)
             deep_set(new, keys=f'Campaign.Event.{event.directory}', value=name)
+            if not (event.is_war_archives or event.is_raid or event.is_coalition):
+                deep_set(new, keys=f'EventGeneral.UnifiedEvent.{event.directory}', value=name)
         # 包名翻译
         for package, server in VALID_PACKAGE.items():
             path = ['Emulator', 'PackageName', package]
@@ -531,7 +547,7 @@ class ConfigGenerator:
                             for task in RAIDS:
                                 insert(task)
                     elif event.is_war_archives:
-                        for task in WAR_ARCHIVES:
+                        for task in WAR_ARCHIVES + ['OperationHandover']:
                             insert(task)
                     elif event.is_coalition:
                         if not hasattr(self, f'_{server}_latest_coalition_date'):
@@ -543,8 +559,14 @@ class ConfigGenerator:
                         if not hasattr(self, f'_{server}_latest_event_date'):
                             setattr(self, f'_{server}_latest_event_date', int(event.date))
                         if int(event.date) == getattr(self, f'_{server}_latest_event_date'):
-                            for task in EVENTS + GEMS_FARMINGS:
+                            for task in EVENTS + MIXED_CAMPAIGNS:
                                 insert(task)
+                            unified_opts = deep_get(
+                                self.args, keys=f'{UNIFIED_EVENT_PATH}.option_{server}', default=[]
+                            )
+                            if event not in unified_opts:
+                                unified_opts.append(event)
+                            deep_set(self.args, keys=f'{UNIFIED_EVENT_PATH}.option_{server}', value=unified_opts)
 
         for task in EVENTS + GEMS_FARMINGS + WAR_ARCHIVES + RAIDS + COALITIONS:
             latest = {}
@@ -556,6 +578,14 @@ class ConfigGenerator:
                 deep_set(self.args, keys=f'{task}.Campaign.Event.option_bold', value=options)
             deep_set(self.args, keys=f'{task}.Campaign.Event.option', value=options)
             deep_set(self.args, keys=f'{task}.Campaign.Event.option_bold', value=options)
+
+        unified_latest = {}
+        for server in ARCHIVES_PREFIX.keys():
+            unified_latest[server] = deep_get(self.args, keys=f'{UNIFIED_EVENT_PATH}.option_{server}', default=[])
+        unified_options = set().union(*unified_latest.values())
+        unified_options = sorted(option for option in unified_options if option != 'campaign_main')
+        deep_set(self.args, keys=f'{UNIFIED_EVENT_PATH}.option', value=unified_options)
+        deep_set(self.args, keys=f'{UNIFIED_EVENT_PATH}.option_bold', value=unified_options)
 
     @staticmethod
     def generate_deploy_template():
@@ -738,19 +768,31 @@ class ConfigUpdater:
         # 更新到最新活动
         server = to_server(deep_get(new, 'Alas.Emulator.PackageName', 'cn'))
         if not is_template:
+            # 统一活动：候选无效时回退（首次升级保留已选当期活动；已结束或跨服时自动跟随当期最新活动）
+            unified_candidates = unified_event_options(new, self.args)
+            has_unified = deep_get(new, UNIFIED_EVENT_PATH) is not None
+            unified = deep_get(new, UNIFIED_EVENT_PATH, 'campaign_main')
+            if unified_candidates and unified not in unified_candidates:
+                existing = deep_get(new, 'Event.Campaign.Event', 'campaign_main')
+                unified = existing if existing in unified_candidates else unified_candidates[0]
+                if has_unified:
+                    deep_set(new, UNIFIED_EVENT_PATH, unified)
+
             for task in EVENTS + RAIDS + COALITIONS:
                 opts = deep_get(self.args, keys=f'{task}.Campaign.Event.option_{server}', default=[])
                 if opts and not deep_get(new, keys=f'{task}.Campaign.Event', default='campaign_main') in opts:
+                    target = unified if (task in EVENTS and unified in opts) else opts[0]
                     deep_set(new,
                              keys=f'{task}.Campaign.Event',
-                             value=opts[0])
+                             value=target)
 
-            for task in GEMS_FARMINGS:
+            for task in MIXED_CAMPAIGNS:
                 opts = deep_get(self.args, keys=f'{task}.Campaign.Event.option_{server}', default=[])
                 if opts and deep_get(new, keys=f'{task}.Campaign.Event', default='campaign_main') not in opts:
+                    target = unified if unified in opts else opts[0]
                     deep_set(new,
                              keys=f'{task}.Campaign.Event',
-                             value=opts[0])
+                             value=target)
         # 作战档案不允许选择 campaign_main
         for task in WAR_ARCHIVES:
             opts = deep_get(self.args, keys=f'{task}.Campaign.Event.option_{server}', default=[])
@@ -805,6 +847,40 @@ class ConfigUpdater:
         new = self._override(new)
 
         return new
+
+    def sync_unified_event(self, data):
+        """一键同步：将活动通用设置中的统一活动写入所有标准活动任务。
+
+        用于用户在 WebUI 修改 UnifiedEvent 并保存时触发。
+
+        Args:
+            data: 实例配置字典，就地修改。
+
+        Returns:
+            bool: 是否发生了实际修改。
+        """
+        unified_candidates = unified_event_options(data, self.args)
+        unified = deep_get(data, UNIFIED_EVENT_PATH, 'campaign_main')
+        if not unified_candidates or unified not in unified_candidates:
+            return False
+        server = to_server(deep_get(data, 'Alas.Emulator.PackageName', 'cn'))
+        changed = False
+        for task in UNIFIED_EVENT_TASKS:
+            if task not in data:
+                continue
+            candidates = deep_get(self.args, keys=f'{task}.Campaign.Event.option_{server}', default=[])
+            if unified not in candidates:
+                continue
+            if task == 'OperationHandover':
+                # 手办交接允许在统一活动之外选择作战档案，不覆盖档案选择
+                current_event = deep_get(data, f'{task}.Campaign.Event', 'campaign_main')
+                if isinstance(current_event, str) and current_event.startswith('war_archives_') \
+                        and current_event in candidates:
+                    continue
+            if deep_get(data, f'{task}.Campaign.Event') != unified:
+                deep_set(data, f'{task}.Campaign.Event', unified)
+                changed = True
+        return changed
 
     def config_redirect(self, old, new):
         """
