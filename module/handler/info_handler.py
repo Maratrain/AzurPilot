@@ -518,6 +518,12 @@ class InfoHandler(ModuleBase):
 
         return None
 
+    def _continuous_story_skip(self):
+        """判断最近两次设备点击是否都点击了右上角剧情跳过按钮。"""
+        history = tuple(self.device.click_record)
+        name = str(STORY_SKIP)
+        return len(history) >= 2 and history[-1] == name and history[-2] == name
+
     def story_skip(self, drop=None):
         """
         跳过剧情对话。
@@ -585,7 +591,13 @@ class InfoHandler(ModuleBase):
             if self._story_confirm.reached():
                 if drop:
                     drop.handle_add(self, before=2)
-                if self.config.STORY_ALLOW_SKIP:
+                task_command = getattr(getattr(self.config, 'task', None), 'command', '') or ''
+                if (not task_command.startswith('Island')
+                        and self._continuous_story_skip()):
+                    # 连续点跳过后仍是剧情画面，点中间推进不可跳过的对话。
+                    logger.info(f'强制剧情推进 {STORY_SKIP_3} -> {STORY_SKIP_CENTER}')
+                    self.device.click(STORY_SKIP_CENTER)
+                elif self.config.STORY_ALLOW_SKIP:
                     logger.info(f'{STORY_SKIP_3} -> {STORY_SKIP}')
                     self.device.click(STORY_SKIP)
                 else:

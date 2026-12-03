@@ -32,6 +32,8 @@ class FakeConfirmTimer:
 class FakeDevice:
     def __init__(self):
         self.clicks = []
+        # story_skip 的强制推进分支会读取最近点击记录；空记录时不会触发
+        self.click_record = []
 
     def click(self, button, *args, **kwargs):
         self.clicks.append(button)
@@ -42,6 +44,7 @@ class FakeStoryHandler:
 
     story_skip = InfoHandler.story_skip
     _identify_siren_device_option = InfoHandler._identify_siren_device_option
+    _continuous_story_skip = InfoHandler._continuous_story_skip
 
     def __init__(self, options, story_option=0, option_confirm=False,
                  allow_skip=False, story_confirm=True):
