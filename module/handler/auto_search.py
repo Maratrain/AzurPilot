@@ -208,6 +208,10 @@ class AutoSearchHandler(EnemySearchingHandler):
     # 上一次确认到 OFF 时的截图，用于要求两次确认来自不同的截图
     _auto_search_off_frame = None
 
+    # 调度器要求切换任务时，退出结算菜单的最长等待（秒）。
+    # 必须明显小于设备层的 60 秒卡死判定，否则退不出去会被判死并重启游戏。
+    auto_search_switch_exit_timeout = 20
+
     def is_auto_search_running(self):
         """
         判断自动搜索是否正在运行。
@@ -252,7 +256,39 @@ class AutoSearchHandler(EnemySearchingHandler):
         return AUTO_SEARCH_MENU_CONTINUE.match_luma(self.device.image, offset=self._auto_search_menu_offset)
 
     def handle_auto_search_continue(self):
+        """点击自动搜索结算菜单的「再次前往」。
+
+        调度器要求切换任务时，先退出结算菜单再抛 TaskEnd 结束当前任务——
+        只返回不结束任务的话，外层地图操作循环会因菜单仍在而每帧空转，
+        期间零点击，设备层的 60 秒卡死计时器不会被重置，最终被误判卡死
+        并重启游戏（cq81 2026-11-13 事故：Main2 刷 16-4，Research 到期
+        190 秒空转 80 轮、0 次点击后报 [设备-卡死] 等待时间过长）。
+
+        Returns:
+            bool: 是否点击过「再次前往」。
+
+        Raises:
+            TaskEnd: 调度器要求切换任务时抛出，由 alas.py 的调度循环正常收尾。
+        """
+        if self.config.task_switched():
+            self._stop_for_task_switched()
+            return False
         return self.appear_then_click(AUTO_SEARCH_MENU_CONTINUE, offset=self._auto_search_menu_offset, interval=2)
+
+    def _stop_for_task_switched(self):
+        """调度器要求切换任务时，退出结算菜单并结束当前任务。
+
+        只返回、不结束任务的写法会让外层地图操作循环空转（见
+        handle_auto_search_continue_retry 的说明）。这里先把游戏从
+        「合计获得奖励」菜单退回关卡页，再抛 TaskEnd 让调度器接手；
+        退出菜单有超时，退不出去也要让位——干等会被设备层判死并重启游戏。
+
+        Raises:
+            TaskEnd: 始终抛出，由 alas.py 的调度循环正常收尾。
+        """
+        logger.info('[处理器-自动搜索] 检测到任务切换请求，退出结算菜单后停止当前任务')
+        self.ensure_auto_search_exit(timeout=self.auto_search_switch_exit_timeout)
+        self.config.task_stop('调度器要求切换任务')
 
     def handle_auto_search_exit(self, drop=None):
         """
@@ -274,14 +310,28 @@ class AutoSearchHandler(EnemySearchingHandler):
         else:
             return False
 
-    def ensure_auto_search_exit(self, skip_first_screenshot=True):
-        """
+    def ensure_auto_search_exit(self, skip_first_screenshot=True, timeout=None):
+        """退出自动搜索结算菜单，回到关卡选择页。
+
+        Args:
+            skip_first_screenshot (bool): 是否跳过首次截图。
+            timeout (int | float | None): 退出流程的最长等待（秒）。
+                None 表示不加超时，保持原有行为；传数值时超时即返回 False。
+                调度器要求切换任务时用短超时，避免退不出去而空转到设备层判卡死。
+
+        Returns:
+            bool: 已回到关卡页返回 True；超时仍未退出返回 False。
+
         Pages:
             in: is_in_auto_search_menu
             out: page_campaign 或 page_event 或 page_sp
         """
         if not self.is_in_auto_search_menu():
             return False
+
+        exit_timer = None
+        if timeout is not None:
+            exit_timer = Timer(timeout, count=0).start()
 
         with self.stat.new(
                 genre=self.config.campaign_name, method=self.config.DropRecord_CombatRecord
@@ -293,10 +343,17 @@ class AutoSearchHandler(EnemySearchingHandler):
                     self.device.screenshot()
 
                 if self.handle_auto_search_exit(drop=drop):
+                    if exit_timer is not None:
+                        exit_timer.reset()
                     continue
 
                 # 结束条件
                 if self.is_in_stage():
                     break
+
+                if exit_timer is not None and exit_timer.reached():
+                    logger.warning(
+                        f'[处理器-自动搜索] 退出结算菜单超过 {timeout}s 仍未回到关卡页，放弃等待')
+                    return False
 
         return True
