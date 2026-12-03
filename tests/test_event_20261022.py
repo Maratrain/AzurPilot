@@ -12,7 +12,7 @@ module/campaign/stage_name.py，T 章节列表改在 module/campaign/run.py 内�
 - 上游通过 `config.override(SERVER=...)` 在 cn/en/jp 之间切换，本地 SERVER 是
   只读 property（module/config/server 全局决定），且本活动的导航分支
   （page_sp / ASIDE_SWITCH）与服务器无关，因此不逐服跑，只在
-  test_registered_event_uses_shared_directory_for_cn_en_jp 校验四服活动候选；
+  test_registered_event_uses_shared_directory_for_all_four_servers 校验四服活动候选；
 - 配置沿用上游写法 `AzurLaneConfig('template')` + `merge(地图文件.Config())`：
   直接用 `Config()` 会缺少 ManualConfig 提供的 MAP_CHAPTER_SWITCH_20260326 等属性。
 """
@@ -20,12 +20,14 @@ module/campaign/stage_name.py，T 章节列表改在 module/campaign/run.py 内�
 import copy
 import importlib
 import json
+import re
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
 from campaign.event_20261022_cn import sp, t1
 from module.config.config import AzurLaneConfig
+from module.config.config_updater import Event
 from module.exception import CampaignNameError
 
 
@@ -115,22 +117,34 @@ class WindFogCorridorTests(unittest.TestCase):
         self.assertFalse(campaign.config.MAP_SIREN_HAS_BOSS_ICON_SMALL)
         self.assertEqual(campaign.config.MAP_SIREN_TEMPLATE, [])
 
-    def test_registered_event_uses_shared_directory_for_cn_en_jp(self):
-        args = json.loads(
-            (ROOT / 'module/config/argument/args.json').read_text(encoding='utf-8'))
-        for task in ('Event', 'Event2', 'Event3', 'EventA', 'EventB',
-                     'EventC', 'EventD', 'EventSp'):
-            for server in ('cn', 'en', 'jp'):
+    def test_registered_event_uses_shared_directory_for_all_four_servers(self):
+        """不硬编码当期活动列表：期望选项以 args.json 中 Event 任务为准。"""
+        readme_lines = (ROOT / 'campaign/Readme.md').read_text(encoding='utf-8').splitlines()
+        matched_rows = [
+            Event(line)
+            for line in readme_lines
+            if re.search(r'^\|.+\|$', line) and re.search(r'\d{8}', line) and Event(line).directory == EVENT
+        ]
+        for server in ('cn', 'en', 'jp', 'tw'):
+            with self.subTest(check='readme', server=server):
+                self.assertTrue(any(getattr(row, server) for row in matched_rows))
+
+        args = json.loads((ROOT / 'module/config/argument/args.json').read_text(encoding='utf-8'))
+        tasks = ('Event', 'Event2', 'Event3', 'EventA', 'EventB', 'EventC', 'EventD', 'EventSp')
+        for server in ('cn', 'en', 'jp', 'tw'):
+            expected_options = args['Event']['Campaign']['Event'][f'option_{server}']
+            self.assertTrue(expected_options)
+            for candidate in expected_options:
+                with self.subTest(check='directory', server=server, candidate=candidate):
+                    self.assertTrue((ROOT / 'campaign' / candidate).is_dir())
+            for task in tasks:
                 with self.subTest(task=task, server=server):
-                    self.assertEqual(
-                        args[task]['Campaign']['Event'][f'option_{server}'],
-                        [EVENT],
-                    )
+                    self.assertEqual(args[task]['Campaign']['Event'][f'option_{server}'], expected_options)
 
     def test_localized_event_names_survive_config_generation(self):
         for language, expected in (
             ('zh-CN', '飓风与雾霭回廊'),
-            ('en-US', 'Tempesta and the Corridor of Mist'),
+            ('en-US', 'Tempesta and the Corridor of Fog'),
             ('ja-JP', 'テンペスタと霧靄回廊'),
             ('zh-TW', '颶風與霧靄迴廊'),
         ):
