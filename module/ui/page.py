@@ -183,10 +183,13 @@ page_coalition.link(button=BACK_ARROW, destination=page_campaign_menu)
 page_campaign_menu.link(button=CAMPAIGN_MENU_GOTO_EVENT, destination=page_coalition)
 
 # 真理学院的转校生
+# 2026.12.03 更新后入口移至主界面，从主界面直点 VERITAS_MAIN_ENTRANCE 进入；
+# 战役菜单的活动入口不再直达联合出击页面。
 page_coalition_veritas = Page(VERITAS_COALITION_CHECK)
 page_coalition_veritas.link(button=VERITAS_HOME, destination=page_main)
 page_coalition_veritas.link(button=VERITAS_BACK, destination=page_campaign_menu)
-page_campaign_menu.link(button=CAMPAIGN_MENU_GOTO_EVENT, destination=page_coalition_veritas)
+page_main.link(button=VERITAS_MAIN_ENTRANCE, destination=page_coalition_veritas)
+page_main_white.link(button=VERITAS_MAIN_ENTRANCE, destination=page_coalition_veritas)
 
 
 def get_coalition_page(event):

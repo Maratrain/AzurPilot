@@ -20,7 +20,6 @@
 import re
 
 from module.campaign.campaign_status import CampaignStatus
-from module.coalition.assets import VERITAS_MAIN_ENTRANCE
 from module.config.config_updater import COALITIONS, EVENTS, GEMS_FARMINGS, HOSPITAL, MARITIME_ESCORTS, RAIDS
 from module.config.time_source import now as current_time
 from module.config.utils import DEFAULT_TIME
@@ -262,16 +261,18 @@ class CampaignEvent(CampaignStatus):
         if self.ui_get_current_page() == page:
             logger.info('[活动战役] 已在联动页面')
             return True
-        elif (self.config.Campaign_Event == 'coalition_20261124' and self.is_in_main()
-              and self.appear_then_click(VERITAS_MAIN_ENTRANCE, offset=(20, 20), interval=2)):
-            self.ui_goto(page, skip_first_screenshot=False)
+        if self.config.Campaign_Event == 'coalition_20261124':
+            # 2026.12.03 更新后真理学院入口移至主界面，从主界面直点入口进入；
+            # 战役菜单的活动入口不再直达联合出击页面，页面图已改为主界面直连。
+            if not self.is_in_main():
+                self.ui_goto_main()
+            self.ui_goto(page)
             return True
-        else:
-            self.ui_goto(page_campaign_menu)
-            # 检查活动是否可用
-            if self.is_event_entrance_available():
-                self.ui_goto(page)
-                return True
+        self.ui_goto(page_campaign_menu)
+        # 检查活动是否可用
+        if self.is_event_entrance_available():
+            self.ui_goto(page)
+            return True
 
     def disable_raid_on_event(self):
         """
