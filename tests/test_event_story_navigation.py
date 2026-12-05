@@ -146,11 +146,11 @@ class VeritasStoryTests(unittest.TestCase):
     def test_navigation_resets_scrolled_story_page(self):
         """剧情页被滑动后通过切换模式重置，重试后能找到剧情入口。"""
         runner = EventStory20261124(config=AzurLaneConfig('template'), device=Mock())
-        runner.ui_ensure = Mock()
+        runner.ui_goto_veritas = Mock(return_value=True)
         runner.coalition_ensure_mode = Mock()
         runner._wait_event_story_state = Mock(side_effect=['unknown', 'story'])
         self.assertEqual(runner.ui_goto_event_story(), 'story')
-        runner.ui_ensure.assert_called_once_with(page_coalition_veritas)
+        runner.ui_goto_veritas.assert_called_once_with()
         self.assertEqual(runner.coalition_ensure_mode.call_args_list, [
             call(event=EVENT_COALITION, mode='story'),
             call(event=EVENT_COALITION, mode='battle'),

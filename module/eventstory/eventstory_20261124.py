@@ -31,7 +31,8 @@ class EventStory20261124(EventStoryBase, CoalitionUI):
         Returns:
             str: 'finish'（已完成）、'story'（有可进入的剧情）、'unknown'（未检测到剧情入口）
         """
-        self.ui_ensure(page_coalition_veritas)
+        if not self.ui_goto_veritas():
+            return 'unknown'
         self.coalition_ensure_mode(event=self.event_name, mode='story')
 
         for _ in range(3):
