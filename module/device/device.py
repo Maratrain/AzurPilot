@@ -396,16 +396,22 @@ class Device(Screenshot, Control, AppControl, Input):
         self._stuck_image_timer.clear()
 
     @contextmanager
-    def stuck_timeout_override(self, image_stuck=None, long_wait=None):
+    def stuck_timeout_override(self, image_stuck=None, long_wait=None, stuck=None):
         """
         临时覆盖卡死检测的超时阈值，退出上下文后自动恢复。
 
         用于登录等待等已知会长时间保持静态画面的场景（如后台模拟器慢启动），
-        避免 _stuck_image_timer 过早触发 GameStuckError 造成重启死循环。
+        避免被判卡死而反复重启。
 
         Args:
-            image_stuck (int | float): 截图无变化判卡死的时间上限，None 表示不修改。
-            long_wait (int | float): 长等待判卡死的时间上限，None 表示不修改。
+            image_stuck (int | float): 静止画面诊断日志的时间间隔，None 表示不修改。
+                注意：静止画面目前只记录诊断、不抛出 GameStuckError（见
+                _check_image_stuck），改它不会延长真正判死的时间；要放宽判死
+                请使用 stuck / long_wait。
+            long_wait (int | float): 长等待判卡死的时间上限
+                （stuck_timer_long），None 表示不修改。
+            stuck (int | float): 操作超时判卡死的时间上限
+                （stuck_timer），None 表示不修改。
 
         Yields:
             None
@@ -414,6 +420,9 @@ class Device(Screenshot, Control, AppControl, Input):
         if image_stuck is not None:
             overrides.append((self._stuck_image_timer, self._stuck_image_timer.limit))
             self._stuck_image_timer.limit = image_stuck
+        if stuck is not None:
+            overrides.append((self.stuck_timer, self.stuck_timer.limit))
+            self.stuck_timer.limit = stuck
         if long_wait is not None:
             overrides.append((self.stuck_timer_long, self.stuck_timer_long.limit))
             self.stuck_timer_long.limit = long_wait

@@ -48,9 +48,11 @@ from module.ui.ui import UI
 
 # 应用重启恢复策略：3 次启动失败后进入观察阶段，观察期间仍无恢复则
 # 由上层调度器执行模拟器重启，避免长时间无效重试。
+# 启动后的等待上限统一由 Restart.LoginWaitTimeout 决定，不再使用固定秒数。
 RESTART_TRIES = 3
-RESTART_FIRST_TRY_WAIT_SECONDS = 30
-RESTART_SUBSEQUENT_TRY_WAIT_SECONDS = 20
+# app_start 之后轮询前台应用的最小等待秒数：配置允许填 1 秒，太小会让慢启动
+# 的模拟器比原先固定 30 秒时更快被判失败，这里是兜底下限。
+RESTART_APP_MIN_WAIT_SECONDS = 30
 RESTART_OBSERVE_SECONDS = 180
 RESTART_OBSERVE_INTERVAL = 15
 # 单次 app_stop/app_start 操作的硬超时秒数。
@@ -345,6 +347,39 @@ class LoginHandler(UI):
             return RESTART_OPERATION_TIMEOUT
         return timeout
 
+    def _app_start_wait_seconds(self):
+        """
+        获取 app_start 之后等待应用进入前台的秒数。
+
+        上限复用 Restart.LoginWaitTimeout，并保证不少于
+        RESTART_APP_MIN_WAIT_SECONDS：配置允许填 1 秒，太小会让慢启动的
+        模拟器比原先固定 30 秒时更快被判失败，必须兜住。
+
+        Returns:
+            float: 等待秒数。
+        """
+        return max(RESTART_APP_MIN_WAIT_SECONDS, self._login_wait_timeout())
+
+    def _wait_app_running(self, timeout, interval=1):
+        """
+        轮询等待目标应用进入前台，替代固定 sleep。
+
+        Args:
+            timeout (int | float): 最长等待秒数。
+            interval (int | float): 两次查询之间的间隔秒数。
+
+        Returns:
+            bool: 应用在前台运行返回 True；超时返回 False。
+        """
+        deadline = time.monotonic() + timeout
+        while 1:
+            if self.device.app_is_running_bounded():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            remaining = deadline - time.monotonic()
+            self.device.sleep(min(interval, remaining))
+
     def handle_app_login(self):
         """
         处理应用登录流程。
@@ -362,11 +397,16 @@ class LoginHandler(UI):
         login_wait_timeout = self._login_wait_timeout()
         logger.info(f'[登录] 登录等待宽容时间 {login_wait_timeout:g} 秒')
         try:
-            # 登录等待阶段放宽卡死检测，避免后台模拟器慢启动时
-            # 静态画面超过默认 30 秒就被误判为 GameStuckError 而陷入重启循环。
+            # 登录等待阶段放宽卡死检测，避免后台模拟器慢启动时被判为
+            # GameStuckError 而陷入重启循环。
+            # 真正触发 GameStuckError 的是 stuck_timer（默认 60 秒）和
+            # stuck_timer_long（默认 195 秒），二者都必须按配置放宽；
+            # 之前的实现只改了只打日志的 _stuck_image_timer，并且把 long_wait
+            # 取了 max(配置, 195)，导致配置值永远无法生效。
             with self.device.stuck_timeout_override(
                     image_stuck=login_wait_timeout,
-                    long_wait=max(login_wait_timeout, self.device.stuck_timer_long.limit)):
+                    stuck=login_wait_timeout,
+                    long_wait=login_wait_timeout):
                 self._handle_app_login()
         finally:
             self.device.screenshot_interval_set()
@@ -481,13 +521,13 @@ class LoginHandler(UI):
                 )
             else:
                 self.device.app_start()
-            wait_seconds = RESTART_FIRST_TRY_WAIT_SECONDS if i == 0 else RESTART_SUBSEQUENT_TRY_WAIT_SECONDS
-            logger.info(f"[重启] 等待 {wait_seconds} 秒让应用启动和稳定...")
-            self.device.sleep(wait_seconds)
-
-            # 用带超时的 ADB 检查验证应用是否已运行，
-            # 避免 uiautomator2 重试在模拟器异常时阻塞恢复流程
-            if self.device.app_is_running_bounded():
+            # 启动后不再固定睡 30 秒：改为轮询前台应用（ADB 带超时查询，
+            # 避免 uiautomator2 重试在模拟器异常时阻塞恢复流程），最多等待
+            # LoginWaitTimeout 秒。原来的固定 sleep 与配置无关，慢启动的
+            # 模拟器会被这 30 秒提前判失败，启动快的场景又白等 30 秒。
+            wait_seconds = self._app_start_wait_seconds()
+            logger.info(f"[重启] 等待应用启动，最多 {wait_seconds:g} 秒...")
+            if self._wait_app_running(wait_seconds):
                 logger.info("[重启] 应用启动成功并正在运行")
                 is_restart_success = True
                 break  # 成功启动，跳出循环

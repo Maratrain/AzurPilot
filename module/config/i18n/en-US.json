@@ -492,7 +492,7 @@
     },
     "LoginWaitTimeout": {
       "name": "Login wait timeout",
-      "help": "Maximum time (seconds) to wait for login/startup to complete after the game restarts.\nIncrease this if the game starts slowly when the emulator runs in the background, to avoid false stuck detection and restart loops.\nDefault 30 seconds; only affects the post-restart login wait phase."
+      "help": "Maximum time (seconds) to wait for startup/login to complete after the game restarts. It applies to two phases:\n1. After the app starts, the polling limit for the game to reach the foreground (never less than 30 seconds);\n2. On the login screen, the threshold for declaring the game stuck (it only restarts when there is no progress for this long).\nIncrease this if the game starts slowly when the emulator runs in the background, to avoid false stuck detection and restart loops.\nDefault 30 seconds; only affects the post-restart startup and login wait phases."
     },
     "MoveChannelFloat": {
       "name": "Remove channel float window on startup",
