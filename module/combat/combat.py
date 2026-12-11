@@ -69,7 +69,9 @@ class Combat(Level, HPBalancer, Retirement, SubmarineCall, CombatAuto, CombatMan
             是否已进入战斗准备或战斗加载状态。
         """
         if self.config.Campaign_UseFleetLock and not self.is_in_map():
-            if self.is_combat_loading():
+            # 战斗加载过快时加载条可能一帧都没被捕捉到，直接进入执行态；
+            # 只看 is_combat_loading() 会漏判，进而在战斗画面里继续点地图按钮。
+            if self.is_combat_loading() or self.is_combat_executing():
                 return True
 
         if self.appear(BATTLE_PREPARATION, offset=(30, 20)):

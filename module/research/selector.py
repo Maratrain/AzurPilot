@@ -131,37 +131,33 @@ class ResearchSelector(ResearchUI):
 
     @Config.when(SERVER='jp')
     def research_detect(self):
-        """
-        实际上此处不需要截图。'image' 是一个空参数。
-        添加此参数仅是为了确保所有 "research_detect" 具有相同的参数签名。
-        """
-        projects = []
-        proj_sorted = []
+        """检测日服当前的 5 个科研项目。
 
-        for _ in range(5):
-            self.device.click_record_clear()
-            """
-            每次进入第 4 个（中右侧）入口时，
-            所有科研项目会从右向左移动 1 个位置。
-            """
-            self.research_goto_detail(3)
-            """
-            'image' 是上述的空参数。
-            我们需要的是当前屏幕 'self.device.image'。
-            """
+        先进入第 4 张卡片详情页，再连续点击右侧翻页箭头顺序识别全部 5 个项目，
+        最后退出详情页并按原始顺序重排。
+        """
+        self.device.click_record_clear()
+        self.research_goto_detail(3)
+
+        projects = []
+        for pos in range(5):
+            if pos:
+                self.device.click(DETAIL_NEXT)
+                # 等待旧项目详情头消失并加载下一项目详情页
+                switching = False
+                for _ in self.loop(skip_first=False):
+                    if not self.appear(RESEARCH_COST_CHECKER, offset=(20, 20)):
+                        switching = True
+                    elif switching:
+                        break
             project = self._research_jp_detect()
             logger.attr('科研项目', project)
             projects.append(project)
-            self.research_detail_quit()
-        """
-        page_research 应与之前保持一致。
-        由于我们首先进入了第 4 个入口，
-        从左到右的索引为 (2, 3, 4, 0, 1)。
-        """
-        for pos in range(5):
-            proj_sorted.append(projects[(pos + 2) % 5])
 
-        self.projects = proj_sorted
+        self.research_detail_quit()
+        # 从第 4 张卡片起顺序访问位置 4、5、1、2、3；
+        # 退出详情页时最后一张卡片居中，列表恢复初始顺序。
+        self.projects = projects[2:] + projects[:2]
 
     @Config.when(SERVER=None)
     def research_detect(self):
