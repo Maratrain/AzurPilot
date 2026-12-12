@@ -12,6 +12,7 @@
 """
 import time
 import typing as t
+from datetime import timezone
 
 from module.base.button import ButtonGrid
 from module.base.decorator import Config, cached_property
@@ -19,11 +20,14 @@ from module.base.filter import Filter
 from module.base.mask import Mask
 from module.base.timer import Timer
 from module.base.utils import *
+from module.config.time_source import now as current_time
+from module.config.utils import server_timezone
 from module.dorm.assets import *
 from module.dorm.buy_furniture import BuyFurniture
+from module.exception import GameStuckError
 from module.handler.assets import POPUP_CONFIRM
 from module.logger import logger
-from module.ocr.ocr import Digit, DigitCounter
+from module.ocr.ocr import Digit, DigitCounter, Ocr
 from module.template.assets import TEMPLATE_DORM_COIN, TEMPLATE_DORM_LOVE
 from module.ui.assets import DORM_CHECK
 from module.ui.page import page_dorm, page_dormmenu
@@ -34,16 +38,20 @@ DORM_CAMERA_SWIPE = (300, 250)
 DORM_CAMERA_RANDOM = (-20, -20, 20, 20)
 OCR_SLOT = DigitCounter(OCR_DORM_SLOT, letter=(107, 89, 82), threshold=128, name='OCR_DORM_SLOT')
 OCR_BUY_FOOD_AMOUNT = Digit(OCR_DORM_BUY_FOOD_AMOUNT, letter=(96, 96, 100), threshold=128, name='OCR_DORM_BUY_FOOD_AMOUNT')
+OCR_BUY_OIL_COST = Digit(OCR_FUEL_COST, letter=(107, 89, 82), threshold=128, name='OCR_DORM_BUY_OIL_COST')
+TEMPLATE_DORM_OIL_COST = DORM_BUY_FOOD_CHECK.crop((0, 0, 28, 32), name='TEMPLATE_DORM_OIL_COST')
 
 
 class OcrDormFood(DigitCounter):
-    """宿舍食物 OCR，识别食物数量格式如 `1000/5800`。"""
+    """宿舍食物 OCR，识别食物数量格式如 `12084/50000`。"""
 
-    # 识别区域包含数字左侧的图标，OCR 可能在数字前多读出一个 '7'。
-    # 从最左侧橙色像素处截断图像即可让图标不参与 OCR：颜色相似度图里
-    # 橙色数字约 250，图标、灰色总数（40000）与背景均低于 130。
+    # The OCR area includes the icon left of the number, OCR may read it as an extra
+    # '7' in front of the number. The image is cut at the leftmost orange pixel, so
+    # the icon is not OCRed. Orange scores about 250 in the color similarity map,
+    # the icon, the gray total (40000) and the background score below 130.
     ORANGE_THRESHOLD = 150
     ORANGE_MARGIN = 5
+    VALID_TOTALS = range(40000, 102001, 2000)
 
     def pre_process(self, image):
         orange = color_similarity_2d(image, color=(239, 158, 49))
@@ -54,7 +62,7 @@ class OcrDormFood(DigitCounter):
         cv2.bitwise_not(gray, dst=gray)
         cv2.convertScaleAbs(gray, alpha=2, dst=gray)
 
-        # 保留橙色数字及其左侧 ORANGE_MARGIN 像素，截掉其余部分
+        # Keep the orange number and ORANGE_MARGIN pixels on its left, cut the rest.
         columns = np.where(orange.max(axis=0) > self.ORANGE_THRESHOLD)[0]
         if len(columns):
             gray = gray[:, max(int(columns[0]) - self.ORANGE_MARGIN, 0):]
@@ -65,16 +73,29 @@ class OcrDormFood(DigitCounter):
         result = super().after_process(result)
 
         if '/' not in result:
-            for exp in range(40000, 90001, 1000):
+            for exp in self.VALID_TOTALS:
                 res = re.match(rf'^(\d+){exp}$', result)
-                if res:
-                    # 10005800 -> 1000/5800
+                if res and int(res.group(1)) <= exp:
+                    # 100040000 -> 1000/40000
                     new = f'{res.group(1)}/{exp}'
                     logger.info(f'[宿舍-OCR] 食物OCR结果 {result} 修正为 {new}')
                     result = new
                     break
 
         return result
+
+    def ocr(self, image, direct_ocr=False):
+        result_list = Ocr.ocr(self, image, direct_ocr=direct_ocr)
+        result = result_list[0] if isinstance(result_list, list) else result_list
+
+        match = re.search(r'(\d+)/(\d+)', result)
+        if match:
+            current, total = int(match.group(1)), int(match.group(2))
+            if current <= total and total in self.VALID_TOTALS:
+                return current, total - current, total
+
+        logger.warning(f'[OCR] 意外的OCR结果: {result_list}')
+        return 0, 0, 0
 
 
 OCR_FILL = OcrDormFood(OCR_DORM_FILL, name='OCR_DORM_FILL')
@@ -151,6 +172,12 @@ class RewardDorm(UI):
 
     @Config.when(DEVICE_CONTROL_METHOD='minitouch')
     def _dorm_feed_long_tap(self, button, count):
+        """通过 minitouch 长按食物按钮进行喂食。
+
+        Args:
+            button (Button): 食物按钮。
+            count (int): 喂食消耗量对应计算出的次数。
+        """
         # 长按喂食，需要 minitouch 支持。
         timeout = Timer(count // 5 + 5).start()
         x, y = random_rectangle_point(button.button)
@@ -176,6 +203,12 @@ class RewardDorm(UI):
 
     @Config.when(DEVICE_CONTROL_METHOD='MaaTouch')
     def _dorm_feed_long_tap(self, button, count):
+        """通过 MaaTouch 长按食物按钮进行喂食。
+
+        Args:
+            button (Button): 食物按钮。
+            count (int): 喂食消耗量对应计算出的次数。
+        """
         timeout = Timer(count // 5 + 5).start()
         x, y = random_rectangle_point(button.button)
         builder = self.device.maatouch_builder
@@ -200,6 +233,12 @@ class RewardDorm(UI):
 
     @Config.when(DEVICE_CONTROL_METHOD='uiautomator2')
     def _dorm_feed_long_tap(self, button, count):
+        """通过 uiautomator2 长按食物按钮进行喂食。
+
+        Args:
+            button (Button): 食物按钮。
+            count (int): 喂食消耗量对应计算出的次数。
+        """
         timeout = Timer(count // 5 + 5).start()
         x, y = random_rectangle_point(button.button)
         self.device.u2.touch.down(x, y)
@@ -221,6 +260,12 @@ class RewardDorm(UI):
 
     @Config.when(DEVICE_CONTROL_METHOD='nemu_ipc')
     def _dorm_feed_long_tap(self, button, count):
+        """通过 nemu_ipc 长按食物按钮进行喂食。
+
+        Args:
+            button (Button): 食物按钮。
+            count (int): 喂食消耗量对应计算出的次数。
+        """
         timeout = Timer(count // 5 + 5).start()
         x, y = random_rectangle_point(button.button)
 
@@ -241,8 +286,13 @@ class RewardDorm(UI):
 
     @Config.when(DEVICE_CONTROL_METHOD=None)
     def _dorm_feed_long_tap(self, button, count):
-        logger.warning(f'[宿舍-喂食] 当前控制方式 {self.config.Emulator_ControlMethod} '
-                       f'不支持DOWN/UP事件，使用多次点击代替')
+        """当控制方式不支持长按抬起时，使用多次点击替代长按。
+
+        Args:
+            button (Button): 食物按钮。
+            count (int): 喂食消耗量对应计算出的次数。
+        """
+        logger.info(f'[宿舍-喂食] 当前控制方式 {self.config.Emulator_ControlMethod} 使用多次点击喂食')
         self.device.multi_click(button, count)
 
     def dorm_view_reset(self):
@@ -289,6 +339,7 @@ class RewardDorm(UI):
 
         # 设置计时器，防止 Alas 偶尔未能检测到 info_bar
         timeout = Timer(1.5, count=3).start()
+        clicked = False
 
         for _ in self.loop():
             # 处理所有弹窗
@@ -297,6 +348,7 @@ class RewardDorm(UI):
 
             # 通过快捷收取按钮收取金币和爱心
             if self.appear_then_click(DORM_QUICK_COLLECT, offset=(20, 20), interval=1):
+                clicked = True
                 continue
 
             # 正常结束
@@ -305,59 +357,110 @@ class RewardDorm(UI):
 
             # 超时结束
             if timeout.reached():
-                logger.warning('[宿舍-收取] 收取超时，可能未检测到信息栏')
+                if clicked:
+                    logger.warning('[宿舍-收取] 已点击一键收取，等待信息栏超时')
+                else:
+                    logger.warning('[宿舍-收取] 等待一键收取按钮超时，未执行点击')
                 break
 
     @cached_property
     def _dorm_food(self):
+        """获取后宅喂食界面的 6 个食物槽位按钮网格。"""
         return ButtonGrid(origin=(395, 410), delta=(129, 0), button_shape=(105, 70), grid_shape=(6, 1), name='FOOD')
 
     @cached_property
     def _dorm_food_ocr(self):
+        """获取后宅 6 个食物槽位的数字库存 OCR 识别对象。"""
         grids = self._dorm_food.crop((54, 41, 101, 66), name='FOOD_AMOUNT')
         return Digit(grids.buttons, letter=(255, 255, 255), threshold=128, name='OCR_DORM_FOOD')
 
     def _dorm_has_food(self, button):
-        """
-        检测指定食物按钮是否有食物（非空槽位）。
+        """检测指定食物按钮是否有食物（非空槽位）。
 
         Args:
             button (Button): 食物按钮。
 
         Returns:
-            bool: 有食物返回 True，空槽位返回 False。
+            bool: 槽位有食物返回 True，空槽位返回 False。
         """
         return np.min(rgb2gray(self.image_crop(button, copy=False))) < 127
 
-    def _dorm_feed_click(self, button, count):
+    def _dorm_feed_click(self, button, count, reserve=None):
         """
         点击食物按钮进行喂食。
 
         Args:
             button (Button): 食物按钮。
-            count (int): 食物使用次数。
+            count (int): 本轮最多使用的食物数量。
+            reserve (int | None): 库存不足时需要保留的总数；None 使用原喂食方案。
 
         Pages:
             in: DORM_FEED_CHECK
         """
         logger.info(f'[宿舍-喂食] 喂食 {button} x {count}')
+        if reserve is not None:
+            self._dorm_feed_reserved(button, count, reserve=reserve)
+            return
         if count <= 3:
             for _ in range(count):
                 self.device.click(button)
                 self.device.sleep((0.5, 0.8))
-            skip_first_screenshot = False
         else:
             self._dorm_feed_long_tap(button, count)
-            skip_first_screenshot = True
 
+        # 连点不会更新截图，长按的最后一帧也在抬手前。用操作后的画面核对喂食状态。
         self.popup_interval_clear()
-        for _ in self.loop(skip_first=skip_first_screenshot):
+        for _ in self.loop(skip_first=False):
             # 结束
             if self.appear(DORM_FEED_CHECK, offset=(20, 20)):
                 break
             # 点击
             if self.handle_popup_cancel('DORM_FEED'):
                 continue
+
+    def _dorm_feed_reserved(self, button, count, reserve):
+        """按剩余数量连续喂食，再核对库存并补点未完成的数量。
+
+        Args:
+            button (Button): 本轮选择的食物按钮。
+            count (int): 本轮最多实际消耗的数量，不代表提交点击的次数。
+            reserve (int): 需要保留的总库存，本次单个食物豁免时为零。
+
+        Pages:
+            in: DORM_FEED_CHECK，已有可用截图
+            out: DORM_FEED_CHECK，库存或饱食度已确认到达本轮终点
+        """
+        index = self._dorm_food.buttons.index(button)
+        target = None
+        previous = None
+        progress = Timer(15, count=3).start()
+        self.popup_interval_clear()
+        for _ in self.loop():
+            remaining = 0
+            handled = self.handle_popup_cancel('DORM_FEED') or self.handle_info_bar()
+            if not handled and self.appear(DORM_FEED_CHECK, offset=(20, 20)):
+                food, fill = self.dorm_food_get()
+                if fill >= 0:
+                    amount = food[index].amount
+                    total = sum(f.amount for f in food)
+                    if target is None:
+                        target = max(amount - count, 0)
+                    if previous is not None and amount < previous:
+                        logger.attr('后宅食物实际消耗', previous - amount)
+                        progress.reset()
+                        # 只在库存确认减少后清理本按钮记录，吞操作仍保留连击检测。
+                        self.device.click_record_remove(button)
+                    previous = amount
+                    if amount <= target or total <= reserve or fill <= food[index].feed:
+                        return
+                    remaining = min(amount - target, total - reserve, fill // food[index].feed)
+
+            # 长批次先识别实际进展，避免把连点耗时误判为卡死。
+            if progress.reached():
+                raise GameStuckError('[宿舍-喂食] 未确认食物库存减少')
+            if remaining > 0:
+                self.device.multi_click(button, remaining)
+                self.device.sleep(1)
 
     def dorm_food_get(self):
         """
@@ -374,11 +477,35 @@ class RewardDorm(UI):
         amount = self._dorm_food_ocr.ocr(self.device.image)
         amount = [a if hf else 0 for a, hf in zip(amount, has_food)]
         food = [Food(feed=f, amount=a) for f, a in zip(FOOD_FEED_AMOUNT, amount)]
-        _, fill, total = OCR_FILL.ocr(self.device.image)
-        if total == 0:
+        current, fill, total = OCR_FILL.ocr(self.device.image)
+        # 零库存是合法结果，槽位中的深色图案不能作为 OCR 失败的依据。
+        if total not in OcrDormFood.VALID_TOTALS or current > total or fill < 0 or current + fill != total:
             fill = -1
         logger.info(f'[宿舍-食物] 食物库存: {[f.amount for f in food]}, 需填充: {fill}')
         return food, fill
+
+    def _dorm_food_reserve(self, total):
+        """记录当天首次可喂食检查，返回本次需要保留的食物总数。
+
+        首次启用当天不豁免；之后按服务器日期换日，仅首次检查且总库存
+        恰好为一个时豁免。操作前持久化，防止任务重试或重启重复豁免。
+
+        Args:
+            total (int): 六种食物的总库存，必须大于零。
+
+        Returns:
+            int: 通常保留一个，次日首次单个食物豁免时返回零。
+        """
+        today = current_time(timezone(server_timezone())).date().isoformat()
+        state = self.config.Dorm_FeedReserveState
+        previous = state.get('day') if isinstance(state, dict) else None
+        if previous != today:
+            self.config.Dorm_FeedReserveState = {'day': today}
+            if isinstance(previous, str) and previous < today and total == 1:
+                logger.info('[宿舍-喂食] 当天首次喂食仅剩一个食物，豁免保留一次')
+                return 0
+            logger.attr('后宅食物保留日期', today)
+        return 1
 
     def dorm_feed_once(self):
         """
@@ -415,15 +542,25 @@ class RewardDorm(UI):
         for selected in FOOD_FILTER.apply(food):
             button = self._dorm_food.buttons[food.index(selected)]
             if selected.amount > 0 and fill > selected.feed:
+                total = sum(f.amount for f in food)
+                reserve = self._dorm_food_reserve(total) if self.config.Dorm_ReserveFood else 0
                 count = min(fill // selected.feed, selected.amount)
-                self._dorm_feed_click(button=button, count=count)
+                # 其他种类仍有库存或本种食物超出饱食度需求时，原方案不会用尽总库存。
+                if self.config.Dorm_ReserveFood and count == total:
+                    count -= reserve
+                    if count <= 0:
+                        logger.info('[宿舍-喂食] 保留最后一个食物到第二天使用')
+                        return False
+                    self._dorm_feed_click(button=button, count=count, reserve=reserve)
+                else:
+                    self._dorm_feed_click(button=button, count=count)
                 return True
 
         return False
 
     def dorm_feed(self):
         """
-        循环执行喂食直到食物用完或饱食度满。
+        循环执行喂食直到可用食物用完或饱食度满。
 
         Returns:
             int: 执行喂食的次数。
@@ -545,12 +682,18 @@ class RewardDorm(UI):
             out: DORM_FEED_CHECK
         """
         self.interval_clear(DORM_BUY_FOOD_CONFIRM)
+        purchase = self.dorm_oil_price()
+        sent = False
         for _ in self.loop():
             # 结束
             if self.match_template_color(DORM_FEED_CHECK, offset=(20, 20)):
+                if sent and purchase:
+                    from module.statistics.resource_flow import record
+                    record(self.config, {'Oil': -purchase[1], 'Food': purchase[0]}, '后宅购粮')
                 break
 
             if self.appear_then_click(DORM_BUY_FOOD_CONFIRM, offset=(20, 20), interval=5):
+                sent = True
                 continue
 
     def dorm_food_run(self, amount):
@@ -576,6 +719,113 @@ class RewardDorm(UI):
         self.dorm_buy_food(amount=amount)
         self.dorm_buy_food_confirm()
         self.dorm_feed_quit()
+
+    def dorm_oil_price(self):
+        """购买弹窗同时确认石油图标、数量和总价，拒绝钻石计价。"""
+        if not self.appear(TEMPLATE_DORM_OIL_COST, offset=(20, 20)):
+            return None
+        amount = OCR_BUY_FOOD_AMOUNT.ocr(self.device.image)
+        cost = OCR_BUY_OIL_COST.ocr(self.device.image)
+        if (not OCR_BUY_FOOD_AMOUNT.last_valid or not OCR_BUY_OIL_COST.last_valid
+                or amount <= 0 or cost <= 0 or cost % amount):
+            return None
+        return amount, cost
+
+    def dorm_oil_quantity(self, amount, unit_cost):
+        """有界调整数量；界面限制数量时使用已确认的较小数量。"""
+        self.appear(FOOD_PLUS, offset=(20, 20))
+        self.appear(FOOD_MINUS, offset=(20, 20))
+        previous = None
+        observation = None
+        for _ in self.loop(skip_first=False, timeout=30):
+            row = self.dorm_oil_price()
+            if row is None:
+                observation = None
+                continue
+            if row != observation:
+                observation = row
+                continue
+            current, cost = row
+            if cost != current * unit_cost:
+                return None
+            if current == amount or (current == previous and current < amount):
+                return current, cost
+            previous = current
+            observation = None
+            self.device.multi_click(FOOD_PLUS if current < amount else FOOD_MINUS,
+                                    n=min(abs(amount - current), 50), interval=(0.1, 0.15))
+        logger.warning('[宿舍-购粮] 数量调整超时，取消购买')
+        return None
+
+    def dorm_buy_oil_food(self, oil, target):
+        """为原调度清油购买以石油计价的食物，不修改日常后宅设置。
+
+        Args:
+            oil (int): 购买前可靠观察的石油。
+            target (int): 需要降到其以下的石油控制线。
+
+        Returns:
+            bool: 购买已确认并返回喂食页；实际消耗由调度器重新观察。
+
+        Pages:
+            in: 任意页面
+            out: page_dorm
+        """
+        from module.scheduler.resources import stable_read
+        self._oil_food_purchase = None
+        if oil < target or oil <= 500:
+            return False
+        self.ui_ensure(page_dormmenu)
+        self.handle_info_bar()
+        self.ui_goto(page_dorm, skip_first_screenshot=True)
+        self.dorm_feed_enter()
+        entered = False
+        for _ in self.loop(skip_first=False, timeout=10):
+            if self.appear(TEMPLATE_DORM_OIL_COST, offset=(20, 20)):
+                entered = True
+                break
+            if self.match_template_color(DORM_FEED_CHECK, offset=(20, 20), interval=3):
+                self.device.click(DORM_BUY_FOOD_ENTER)
+                continue
+            if self.handle_info_bar():
+                continue
+        if not entered:
+            logger.warning('[宿舍-购粮] 无法进入石油购粮弹窗')
+            self.dorm_feed_quit()
+            return False
+        row = stable_read(self, lambda: self.appear(TEMPLATE_DORM_OIL_COST, offset=(20, 20)), self.dorm_oil_price)
+        if row is None:
+            logger.warning('[宿舍-购粮] 无法可靠确认石油价格')
+            self.dorm_feed_quit()
+            return False
+        unit_cost = row[1] // row[0]
+        # 最小数量使余油严格低于目标，且不突破已有的 500 石油安全网。
+        amount = min((oil - target) // unit_cost + 1, (oil - 500) // unit_cost)
+        row = self.dorm_oil_quantity(amount, unit_cost) if amount > 0 else None
+        if row is None or row[1] > oil - 500:
+            self.dorm_feed_quit()
+            return False
+        logger.attr('石油控制-购粮数量', row[0])
+        logger.attr('石油控制-购粮花费', row[1])
+        confirmed = False
+        sent = False
+        for _ in self.loop(skip_first=False, timeout=10):
+            if self.match_template_color(DORM_FEED_CHECK, offset=(20, 20)):
+                confirmed = sent
+                break
+            stop = getattr(getattr(self, 'config', None), 'stop_event', None)
+            if stop and stop.is_set():
+                break
+            if self.appear(TEMPLATE_DORM_OIL_COST, offset=(20, 20)):
+                if self.appear_then_click(DORM_BUY_FOOD_CONFIRM, offset=(20, 20), interval=3):
+                    sent = True
+                    continue
+            if self.handle_info_bar():
+                continue
+        self.dorm_feed_quit()
+        if confirmed:
+            self._oil_food_purchase = row
+        return confirmed
 
     def dorm_run(self, feed=True, collect=True, buy_furniture=False):
         """
