@@ -671,6 +671,7 @@ class Combat(Combat_, MapEventHandler):
                 raise GameBugError('CL1 combat timeout')
 
             if self.handle_submarine_call(submarine_mode):
+                exp_info_timer.clear()
                 continue
             # 失败时不更改自动搜索选项
             enable = success if success is not None else None
