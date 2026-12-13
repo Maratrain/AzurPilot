@@ -13,9 +13,10 @@ import inspect
 import json
 import threading
 import unittest
-from unittest.mock import Mock, call, create_autospec, patch
+from unittest.mock import MagicMock, Mock, call, create_autospec, patch
 
 from alas import RESTART_EMULATOR_OP_TIMEOUT, AzurLaneAutoScript
+from module.device.connection_attr import ConnectionAttr
 from module.device.env import IS_WINDOWS
 
 if IS_WINDOWS:
@@ -166,6 +167,23 @@ class TestMumu12StateQuery(unittest.TestCase):
         platform.emulator_instance.emulator.path = 'F:/mumu/shell/MuMuPlayer.exe'
         platform.emulator_instance.MuMuPlayer12_id = 0
         return platform, patch.object(platform_windows, 'run_mumu_manager', return_value=stdout)
+
+    def test_start_aborts_when_instance_does_not_stop(self):
+        """关闭确认超时后不得继续启动，避免启动请求被尚未退出的实例吞掉。"""
+        platform, _ = self.make_platform('')
+        platform.config.EmulatorInfo_Emulator = 'MuMuPlayer12'
+        platform._emulator_instance = platform.emulator_instance
+        platform.emulator_instance.type = 'MuMuPlayer12'
+        platform._ensure_mumu12_instance_stopped = Mock()
+        platform._mumu12_wait_stopped = Mock(return_value=False)
+
+        self.assertFalse(platform.emulator_start())
+
+        platform._mumu12_wait_stopped.assert_called_once_with(
+            'F:/mumu/shell/MuMuPlayer.exe', 0
+        )
+        platform.emulator_start_watch.assert_not_called()
+        self.assertEqual(1, platform._emulator_function_wrapper.call_count)
 
     def test_parses_instance_states(self):
         platform, patched = self.make_platform(
@@ -644,6 +662,24 @@ class TestRestartEmulatorBusyHandling(unittest.TestCase):
 
         self.assertTrue(script._try_restart_emulator())
         self.assertEqual(4, device.emulator_start.call_args.kwargs['failures'])
+
+
+class TestWsaSerialCheck(unittest.TestCase):
+    def test_unsupported_methods_are_switched_to_uiautomator2(self):
+        device = ConnectionAttr.__new__(ConnectionAttr)
+        device.serial = 'wsa-0'
+        device.revise_serial = Mock(return_value='wsa-0')
+        device.config = MagicMock()
+        device.config.Emulator_Serial = 'wsa-0'
+        device.config.Emulator_ScreenshotMethod = 'ADB'
+        device.config.Emulator_ControlMethod = 'minitouch'
+
+        device.serial_check()
+
+        self.assertEqual('127.0.0.1:58526', device.serial)
+        self.assertEqual('uiautomator2', device.config.Emulator_ScreenshotMethod)
+        self.assertEqual('uiautomator2', device.config.Emulator_ControlMethod)
+        device.config.multi_set.assert_called_once_with()
 
 
 if __name__ == '__main__':

@@ -764,4 +764,3 @@ def read_run_param(config, attr, default, minimum=None, maximum=None):
         logger.warning(f'运行参数 {attr}={value} 高于上限 {maximum}，取上限')
         return maximum
     return value
-

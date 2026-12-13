@@ -688,7 +688,7 @@ class PlatformWindows(PlatformBase, EmulatorManager):
             if time.monotonic() >= deadline:
                 logger.warning(
                     f'[设备-Windows] MuMuPlayer12 实例 {index} 在 '
-                    f'{MUMU12_STOP_WAIT_TIMEOUT} 秒内仍未关闭，继续启动流程'
+                    f'{MUMU12_STOP_WAIT_TIMEOUT} 秒内仍未关闭，跳过本次启动'
                 )
                 return False
             time.sleep(MUMU12_STATE_POLL_INTERVAL)
@@ -956,7 +956,8 @@ class PlatformWindows(PlatformBase, EmulatorManager):
                 self._ensure_mumu12_instance_stopped(exe, index)
             # shutdown 是异步的，必须确认实例真的停了再启动，
             # 否则启动请求会被吞掉（命令报成功、实例起不来）
-            self._mumu12_wait_stopped(exe, index)
+            if not self._mumu12_wait_stopped(exe, index):
+                return False
 
         # 再启动
         if not self._emulator_function_wrapper(self._emulator_start):

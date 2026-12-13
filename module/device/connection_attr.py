@@ -297,7 +297,10 @@ class ConnectionAttr:
             self.serial = '127.0.0.1:58526'
             if self.config.Emulator_ScreenshotMethod != 'uiautomator2' \
                     or self.config.Emulator_ControlMethod != 'uiautomator2':
-                raise RequestHumanTakeover('WSA 需要选择 uiautomator2 截图和控制方式')
+                logger.warning('[设备-属性] WSA 需要 uiautomator2，已自动切换截图和控制方式')
+                with self.config.multi_set():
+                    self.config.Emulator_ScreenshotMethod = 'uiautomator2'
+                    self.config.Emulator_ControlMethod = 'uiautomator2'
         if self.is_over_http:
             if self.config.Emulator_ScreenshotMethod not in ["ADB", "uiautomator2", "aScreenCap"] \
                     or self.config.Emulator_ControlMethod not in ["ADB", "uiautomator2", "minitouch"]:
