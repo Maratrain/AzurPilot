@@ -687,9 +687,6 @@ class RewardDorm(UI):
         for _ in self.loop():
             # 结束
             if self.match_template_color(DORM_FEED_CHECK, offset=(20, 20)):
-                if sent and purchase:
-                    from module.statistics.resource_flow import record
-                    record(self.config, {'Oil': -purchase[1], 'Food': purchase[0]}, '后宅购粮')
                 break
 
             if self.appear_then_click(DORM_BUY_FOOD_CONFIRM, offset=(20, 20), interval=5):

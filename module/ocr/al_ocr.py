@@ -533,7 +533,25 @@ class AlOcr:
         model: 识别模型实例（懒加载）。
         _det_model: 检测模型实例（懒加载）。
     """
-    def __init__(self, **kwargs):
+    def __init__(self, *, config=None, settings=None, save_debug_images=False, **kwargs):
+        """初始化 AlOcr 识别器实例。
+
+        可传入当前配置或固定设置；省略时在首次使用时读取默认配置。
+
+        Args:
+            config (AzurLaneConfig | None): 配置对象，与 settings 互斥。
+            settings (OcrSettings | None): 固定设置快照，与 config 互斥。
+            save_debug_images (bool): 是否保存单行字图，默认关闭。只影响本识别器，不影响共享模型。
+            **kwargs: 附加关键字参数，支持 name 参数指定模型名称。
+
+        Raises:
+            ValueError: 同时指定了 config 和 settings。
+        """
+        if config is not None and settings is not None:
+            raise ValueError('config 和 settings 不能同时指定')
+        self._config = config
+        self._settings = settings
+        self.save_debug_images = save_debug_images
         self.model = None
         self.name = kwargs.get("name", "en")
         self.params = {}
@@ -589,18 +607,16 @@ class AlOcr:
                 shutil.copy(img, filepath)
 
             # 限制文件数量为 100
-            files = [
-                os.path.join(folder, f)
-                for f in os.listdir(folder)
-                if os.path.isfile(os.path.join(folder, f))
-            ]
+            # DirEntry 复用目录枚举信息，避免每行 OCR 对全部调试图重复查询文件属性。
+            with os.scandir(folder) as entries:
+                files = [entry for entry in entries if entry.is_file()]
             if len(files) > 100:
-                files.sort(key=os.path.getmtime)
+                files.sort(key=lambda entry: entry.stat().st_mtime)
                 # 保留最新的 100 个文件
                 for f in files[:-100]:
                     try:
-                        os.remove(f)
-                    except:
+                        os.remove(f.path)
+                    except OSError:
                         pass
         except Exception as e:
             # 不应因调试图片保存失败而崩溃主进程
@@ -616,7 +632,8 @@ class AlOcr:
             if hasattr(res, "txts") and res.txts:
                 txt = res.txts[0]
 
-            self._save_debug_image(img_fp, txt)
+            if self.save_debug_images:
+                self._save_debug_image(img_fp, txt)
             return txt
         except Exception as e:
             logger.error(f"AlOcr.ocr异常: {e}")
@@ -746,7 +763,8 @@ class AlOcr:
                     txt = res.txts[0]
 
                 results.append(txt)
-                self._save_debug_image(img, txt)
+                if self.save_debug_images:
+                    self._save_debug_image(img, txt)
             except Exception as e:
                 logger.error(f"AlOcr.ocr_for_single_lines exception on image {i}: {e}")
                 raise

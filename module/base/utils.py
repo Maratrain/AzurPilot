@@ -4,33 +4,41 @@
 图像加载与服务器回退、字母提取等底层工具函数。
 """
 
+import os
 import random
 import re
+from io import BytesIO
 
 import cv2
 import numpy as np
 from PIL import Image
 
 REGEX_NODE = re.compile(r'(-?[A-Za-z]+)(-?\d+)')
+_ANDROID_RUNTIME = os.environ.get('AZURPILOT_ANDROID') == '1'
 TEMPLATE_MATCH_NON_NATIVE_720P = False
 TEMPLATE_MATCH_NON_NATIVE_720P_THRESHOLD = 0.75
 TEMPLATE_MATCH_NON_NATIVE_720P_RESOLUTION = (1280, 720)
 
 
 def set_template_match_non_native_720p(enabled, resolution=(1280, 720)):
+    """设置非原生 720p 截图的模板匹配模式与分辨率。
+
+    Args:
+        enabled (bool): 是否启用非原生 720p 匹配调整。
+        resolution (tuple[int, int]): 当前截图分辨率 (宽, 高)。
+    """
     global TEMPLATE_MATCH_NON_NATIVE_720P, TEMPLATE_MATCH_NON_NATIVE_720P_RESOLUTION
     TEMPLATE_MATCH_NON_NATIVE_720P = bool(enabled)
     TEMPLATE_MATCH_NON_NATIVE_720P_RESOLUTION = resolution
 
 
 def lower_template_match_similarity(similarity):
-    """
-    对非原生 720p 截图放宽模板匹配阈值。
+    """对非原生 720p 截图放宽模板匹配阈值。
 
     当截图不是以 1280x720 原始分辨率捕获时，将严格阈值限制在 0.75。
 
     Args:
-        similarity: 0~1 范围的 cv2.TM_CCOEFF_NORMED 阈值。
+        similarity (float): 0~1 范围的 cv2.TM_CCOEFF_NORMED 阈值。
 
     Returns:
         float: 调整后的相似度阈值。
@@ -521,13 +529,27 @@ def location2node(location):
 
 
 def xywh2xyxy(area):
-    """将 (x, y, 宽度, 高度) 格式转换为 (x1, y1, x2, y2) 格式。"""
+    """将 (x, y, 宽度, 高度) 格式转换为 (x1, y1, x2, y2) 格式。
+
+    Args:
+        area (tuple): (x, y, 宽度, 高度)。
+
+    Returns:
+        tuple[int, int, int, int]: (x1, y1, x2, y2)。
+    """
     x, y, w, h = area
     return x, y, x + w, y + h
 
 
 def xyxy2xywh(area):
-    """将 (x1, y1, x2, y2) 格式转换为 (x, y, 宽度, 高度) 格式。"""
+    """将 (x1, y1, x2, y2) 格式转换为 (x, y, 宽度, 高度) 格式。
+
+    Args:
+        area (tuple): (x1, y1, x2, y2)。
+
+    Returns:
+        tuple[int, int, int, int]: (x, y, 宽度, 高度)。
+    """
     x1, y1, x2, y2 = area
     return min(x1, x2), min(y1, y2), abs(x2 - x1), abs(y2 - y1)
 
@@ -543,12 +565,15 @@ def load_image(file, area=None):
     Returns:
         np.ndarray: 图像数组。
     """
-    # 始终记得关闭 Image 对象
+    # Android 的 PRoot 会转发文件系统调用，避免解码模板时反复跨进程读取小块。
+    if _ANDROID_RUNTIME and area is not None and isinstance(file, str) and file.endswith('.png'):
+        with open(file, 'rb', buffering=0) as stream:
+            file = BytesIO(stream.read())
     with Image.open(file) as f:
         if area is not None:
-            f = f.crop(area)
-
-        image = np.array(f)
+            image = np.array(f.crop(area))
+        else:
+            image = np.array(f)
 
     channel = image_channel(image)
     if channel == 4:
@@ -794,8 +819,7 @@ def rgb2luma(image):
         np.ndarray: 亮度通道，形状 (height, width)。
     """
     image = cv2.cvtColor(image, cv2.COLOR_RGB2YUV)
-    luma, _, _ = cv2.split(image)
-    return luma
+    return cv2.extractChannel(image, 0)
 
 
 def get_color(image, area):
@@ -818,10 +842,51 @@ class ImageNotSupported(Exception):
     pass
 
 
+def _image_grayscale(image):
+    """使用与按钮资源提取相同的亮度转换，返回二维图像。"""
+    channel = image_channel(image)
+    if channel == 3:
+        return cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    if channel == 4:
+        return cv2.cvtColor(image, cv2.COLOR_RGBA2GRAY)
+    if image.ndim == 2:
+        return image
+    raise ImageNotSupported(f'shape={image.shape}')
+
+
+def _row_flags(gray, threshold, foreground):
+    if not foreground:
+        return gray.min(axis=1) < threshold
+    if (threshold == 0 and gray.dtype == np.uint8 and gray.shape[1] % 8 == 0
+            and gray.strides[1] == gray.itemsize):
+        # 按每八个像素归并，非连续切片使用逐像素比较。
+        return np.bitwise_or.reduce(gray.view(np.uint64), axis=1) != 0
+    return gray.max(axis=1) > threshold
+
+
+def _bbox_of_gray(gray, threshold, foreground, error_message):
+    if not gray.size:
+        raise ImageNotSupported(error_message)
+    height, width = gray.shape
+    row_content = _row_flags(gray, threshold, foreground)
+    y1 = int(row_content.argmax())
+    if not row_content[y1]:
+        raise ImageNotSupported(error_message)
+    y2 = int(height - row_content[::-1].argmax())
+    # 只扫描包含内容的行范围，避免创建整图掩码。
+    band = gray[y1:y2]
+    if foreground:
+        col_content = band.max(axis=0) > threshold
+    else:
+        col_content = band.min(axis=0) < threshold
+    x1 = int(col_content.argmax())
+    x2 = int(width - col_content[::-1].argmax())
+    return x1, y1, x2, y2
+
+
 def get_bbox(image, threshold=0):
     """
     获取图像内容的外接边界框。
-    pillow getbbox() 的 opencv 实现。
 
     Args:
         image (np.ndarray): 图像数组。
@@ -834,54 +899,13 @@ def get_bbox(image, threshold=0):
     Raises:
         ImageNotSupported: 获取边界框失败时抛出。
     """
-    channel = image_channel(image)
-    # 转换为灰度图
-    if channel == 3:
-        # RGB
-        mask = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-        cv2.threshold(mask, threshold, 255, cv2.THRESH_BINARY, dst=mask)
-    elif channel == 0:
-        # 灰度图
-        _, mask = cv2.threshold(image, threshold, 255, cv2.THRESH_BINARY)
-    elif channel == 4:
-        # RGBA
-        mask = cv2.cvtColor(image, cv2.COLOR_RGBA2GRAY)
-        cv2.threshold(mask, threshold, 255, cv2.THRESH_BINARY, dst=mask)
-    else:
-        raise ImageNotSupported(f'shape={image.shape}')
-
-    # 查找边界框
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_y, min_x = mask.shape
-    max_x = 0
-    max_y = 0
-    # 全黑图像
-    if not contours:
-        raise ImageNotSupported(f'Cannot get bbox from a pure black image')
-    for contour in contours:
-        # x, y, w, h
-        x1, y1, x2, y2 = cv2.boundingRect(contour)
-        x2 += x1
-        y2 += y1
-        if x1 < min_x:
-            min_x = x1
-        if y1 < min_y:
-            min_y = y1
-        if x2 > max_x:
-            max_x = x2
-        if y2 > max_y:
-            max_y = y2
-    if min_x < max_x and min_y < max_y:
-        return min_x, min_y, max_x, max_y
-    else:
-        # 正常情况下不应出现
-        raise ImageNotSupported(f'Empty bbox {(min_x, min_y, max_x, max_y)}')
+    gray = _image_grayscale(image)
+    return _bbox_of_gray(gray, threshold, True, 'Cannot get bbox from a pure black image')
 
 
 def get_bbox_reversed(image, threshold=255):
     """
     获取图像内容的外接边界框（反向阈值）。
-    pillow getbbox() 的 opencv 实现。
 
     Args:
         image (np.ndarray): 图像数组。
@@ -894,48 +918,8 @@ def get_bbox_reversed(image, threshold=255):
     Raises:
         ImageNotSupported: 获取边界框失败时抛出。
     """
-    channel = image_channel(image)
-    # 转换为灰度图
-    if channel == 3:
-        # RGB
-        mask = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
-        cv2.threshold(mask, 0, threshold, cv2.THRESH_BINARY, dst=mask)
-    elif channel == 0:
-        # 灰度图
-        mask = cv2.threshold(image, 0, threshold, cv2.THRESH_BINARY)
-    elif channel == 4:
-        # RGBA
-        mask = cv2.cvtColor(image, cv2.COLOR_RGBA2GRAY)
-        cv2.threshold(mask, 0, threshold, cv2.THRESH_BINARY, dst=mask)
-    else:
-        raise ImageNotSupported(f'shape={image.shape}')
-
-    # 查找边界框
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_y, min_x = mask.shape
-    max_x = 0
-    max_y = 0
-    # 全黑图像
-    if not contours:
-        raise ImageNotSupported(f'Cannot get bbox from a pure black image')
-    for contour in contours:
-        # x, y, w, h
-        x1, y1, x2, y2 = cv2.boundingRect(contour)
-        x2 += x1
-        y2 += y1
-        if x1 < min_x:
-            min_x = x1
-        if y1 < min_y:
-            min_y = y1
-        if x2 > max_x:
-            max_x = x2
-        if y2 > max_y:
-            max_y = y2
-    if min_x < max_x and min_y < max_y:
-        return min_x, min_y, max_x, max_y
-    else:
-        # 正常情况下不应出现
-        raise ImageNotSupported(f'Empty bbox {(min_x, min_y, max_x, max_y)}')
+    gray = _image_grayscale(image)
+    return _bbox_of_gray(gray, threshold, False, 'Cannot get bbox from an image without content')
 
 
 def color_similarity(color1, color2):
@@ -1087,6 +1071,26 @@ def color_similarity_2d(image, color):
     return positive
 
 
+def image_color_count(image, color, threshold=34, count=50):
+    """判断图像中与指定颜色接近的像素数量是否超过阈值。
+
+    threshold 使用「容差」语义：0 表示完全相同，值越大越宽松，
+    与 color_mask() 保持一致。旧的「相似度」阈值 221 等价于容差 34。
+
+    Args:
+        image (np.ndarray): 图像数组，形状 (height, width, channel)。
+        color (tuple): 目标 RGB 颜色。
+        threshold (int): 颜色容差，0 表示完全相同，值越大越宽松。
+        count (int): 像素计数阈值。
+
+    Returns:
+        bool: 匹配像素数超过 count 返回 True。
+    """
+    mask = color_mask(image, color, threshold=threshold)
+    sum_ = cv2.countNonZero(mask)
+    return sum_ > count
+
+
 def color_mask(image, color, threshold=30):
     """生成与指定颜色接近的像素的二值掩码。
 
@@ -1105,6 +1109,12 @@ def color_mask(image, color, threshold=30):
         np.ndarray: 形状 (height, width) 的 uint8 数组，
             匹配像素为 255，其余为 0。
     """
+    # 纯黑或纯白时，正负色差中有一项恒为零，可直接检查三个通道的范围。
+    if image.dtype == np.uint8 and isinstance(threshold, int) and 0 <= threshold <= 255:
+        if tuple(color) == (255, 255, 255):
+            return cv2.inRange(image, (255 - threshold,) * 3, (255, 255, 255))
+        if tuple(color) == (0, 0, 0):
+            return cv2.inRange(image, (0, 0, 0), (threshold,) * 3)
     h, w = image.shape[:2]
     if h * w < 30000:
         # 3 通道路径在极小图上更快（单次调用开销占主导）
@@ -1119,6 +1129,9 @@ def color_mask(image, color, threshold=30):
         cv2.max(r, b, dst=r)
         negative = r
         cv2.add(positive, negative, dst=positive)
+        # diff 恒非负，因此「diff <= threshold 处为 255」等价于
+        # inRange(255 - diff, 255 - threshold, 255)，
+        # 可省去 color_similarity_2d 中一次 bitwise_not
         cv2.threshold(positive, threshold, 255, cv2.THRESH_BINARY_INV, dst=positive)
         return positive
     # 大图逐通道减法 + 缓冲区复用更优
@@ -1136,32 +1149,9 @@ def color_mask(image, color, threshold=30):
     cv2.subtract(cb, b, dst=diff)
     cv2.max(negative, diff, dst=negative)
     cv2.add(positive, negative, dst=positive)
+    # 同上，diff 恒非负，直接用阈值化取代 inRange + bitwise_not
     cv2.threshold(positive, threshold, 255, cv2.THRESH_BINARY_INV, dst=positive)
     return positive
-
-
-def image_color_count(image, color, threshold=221, count=50):
-    """判断图像中与指定颜色相似的像素数量是否超过阈值。
-
-    result = sat_mul(sat_add(max_c(sat_sub(image - l)), max_c(sat_sub(l - image))), 255 / threshold)
-    where l = (r, g, b), sat_sub/sat_add/sat_mul are uint8 saturating ops,
-    max_c takes the per-pixel maximum across channels, and the scale step
-    is skipped when threshold = 255.
-    For l = (255, 255, 255): result = sat_mul(max_c(~image), 255 / threshold).
-
-    Args:
-        image (np.ndarray): 图像数组。
-        color (tuple): RGB 颜色。
-        threshold (int): 相似度阈值，255 表示完全相同，值越低越宽松。
-        count (int): 像素计数阈值。
-
-    Returns:
-        bool: 相似像素数超过 count 返回 True。
-    """
-    mask = color_similarity_2d(image, color=color)
-    cv2.inRange(mask, threshold, 255, dst=mask)
-    sum_ = cv2.countNonZero(mask)
-    return sum_ > count
 
 
 def extract_letters(image, letter=(255, 255, 255), threshold=128):

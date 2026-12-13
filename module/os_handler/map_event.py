@@ -12,7 +12,7 @@ import numpy as np
 from module.base.timer import Timer
 from module.base.utils import area_offset, color_similar, get_color
 from module.combat.assets import *
-from module.exception import CampaignEnd
+from module.exception import CampaignEnd, GameTooManyClickError
 from module.handler.assets import POPUP_CANCEL, POPUP_CONFIRM, STORY_SKIP_3
 from module.logger import logger
 from module.os.assets import GLOBE_GOTO_MAP
@@ -473,7 +473,40 @@ class MapEventHandler(EnemySearchingHandler):
 
         return cleared
 
+    _os_auto_search_enable_timeout = 45
+
+    def _os_auto_search_enable_click(self, button):
+        """开启自律寻敌的带预算重试点击。
+
+        装置探测演出、剧情收尾期间游戏可能持续数秒不响应该按钮，
+        连续重试是有意行为：与剧情选项处理同法，点击后清空共用点击
+        记录，避免被「15 次内同一按钮 ≥12 次」的防连点阈值在快刷
+        间隔下约 7 秒就判死；改由 _os_auto_search_enable_timeout 秒
+        预算兜底，超时仍未生效才按点击无效上报。
+
+        Args:
+            button: AUTO_SEARCH_OS_MAP_OPTION_OFF 或 _OFF_DISABLED。
+        """
+        if '_os_auto_search_enable_timer' not in self.__dict__:
+            self._os_auto_search_enable_timer = Timer(self._os_auto_search_enable_timeout)
+        if not self._os_auto_search_enable_timer.started():
+            self._os_auto_search_enable_timer.start()
+        elif self._os_auto_search_enable_timer.reached():
+            self._os_auto_search_enable_timer.clear()
+            raise GameTooManyClickError(
+                f'[大世界-搜索] 自律寻敌连续点击 {self._os_auto_search_enable_timeout} 秒仍未生效')
+        self.device.click(button)
+        # 连续重试会累积共用点击记录，点击后清空；卡死检测由上方预算兜底
+        self.device.click_record_clear()
+
+    def _os_auto_search_enable_budget_clear(self):
+        """确认自律开启、领奖、剧情打断或离开地图时，清零开启自律的重试预算。"""
+        timer = self.__dict__.get('_os_auto_search_enable_timer')
+        if timer is not None:
+            timer.clear()
+
     _os_auto_search_battle_settle_time = 2
+
 
     def _os_auto_search_battle_settle_start(self):
         """记录一场战斗刚刚结束。
@@ -530,9 +563,32 @@ class MapEventHandler(EnemySearchingHandler):
                 # 战斗结算刚回到地图，按钮可能还是界面重建的过渡外观；
                 # 此期间点击会把仍在执行的自律寻敌关掉，等状态稳定后再处理。
                 return False
-            if self.match_template_color(AUTO_SEARCH_OS_MAP_OPTION_OFF, offset=(5, 120), interval=3):
-                self.device.click(AUTO_SEARCH_OS_MAP_OPTION_OFF)
-                self.interval_reset(AUTO_SEARCH_OS_MAP_OPTION_OFF_DISABLED)
+            collecting = getattr(self, '_collecting_siren_resources', False)
+            click_interval = 0.5 if fast_farming and not collecting else 3
+            if collecting:
+                # 拾取柱子和剧情切回地图时，仍在运行的自律会短暂显示关闭。
+                # 首次开启无需等待，之后给游戏留出恢复时间，两种关闭外观共用冷却。
+                if (self.appear(STORY_SKIP_3, offset=(20, 20))
+                        or not self.is_in_map()
+                        or self.match_template_color(AUTO_SEARCH_OS_MAP_OPTION_ON, offset=(5, 120))):
+                    for button in (AUTO_SEARCH_OS_MAP_OPTION_OFF, AUTO_SEARCH_OS_MAP_OPTION_OFF_DISABLED):
+                        self.get_interval_timer(button, interval=click_interval, renew=True).reset()
+                    self._os_auto_search_enable_budget_clear()
+                    return False
+            elif fast_farming:
+                # 剧情可能透出地图按钮，先处理剧情；回到地图后才重试开启自律。
+                if self.appear(STORY_SKIP_3, offset=(20, 20)):
+                    self._os_auto_search_enable_budget_clear()
+                    return False
+                if not self.is_in_map():
+                    self._os_auto_search_enable_budget_clear()
+                    return False
+            if self.match_template_color(AUTO_SEARCH_OS_MAP_OPTION_OFF,
+                                         offset=(5, 120), interval=click_interval):
+                self._os_auto_search_enable_click(AUTO_SEARCH_OS_MAP_OPTION_OFF)
+                # 两种关闭外观共用重试间隔，避免按钮变灰后在下一帧重复点击。
+                self.get_interval_timer(AUTO_SEARCH_OS_MAP_OPTION_OFF_DISABLED,
+                                        interval=click_interval, renew=True).reset()
                 return True
             # 游戏客户端有时会 bug，AUTO_SEARCH_OS_MAP_OPTION_OFF 灰显但仍可点击
             if self.match_template_color(AUTO_SEARCH_OS_MAP_OPTION_OFF_DISABLED, offset=(5, 120), interval=3):
