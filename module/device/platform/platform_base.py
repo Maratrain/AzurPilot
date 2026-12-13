@@ -233,10 +233,22 @@ class PlatformBase(Connection, EmulatorManagerBase):
         if emulator == 'auto':
             emulator = ''
 
+        def parse_info(value):
+            if isinstance(value, str):
+                value = value.strip().replace('\n', '')
+                if value in ['None', 'False', 'True']:
+                    value = ''
+                return value
+            else:
+                return ''
+
+        name = parse_info(self.config.EmulatorInfo_name)
+        path = parse_info(self.config.EmulatorInfo_path)
+
         return EmulatorInfo(
             emulator=emulator,
-            name=self._emulator_field('name'),
-            path=self._emulator_field('path'),
+            name=name,
+            path=path,
         )
 
     @cached_property

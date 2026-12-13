@@ -1071,24 +1071,29 @@ def color_similarity_2d(image, color):
     return positive
 
 
-def image_color_count(image, color, threshold=34, count=50):
-    """判断图像中与指定颜色接近的像素数量是否超过阈值。
+def image_color_count(image, color, threshold=221, count=50):
+    """判断图像中与指定颜色相似的像素数量是否超过阈值。
 
-    threshold 使用「容差」语义：0 表示完全相同，值越大越宽松，
-    与 color_mask() 保持一致。旧的「相似度」阈值 221 等价于容差 34。
+    result = sat_mul(sat_add(max_c(sat_sub(image - l)), max_c(sat_sub(l - image))), 255 / threshold)
+    where l = (r, g, b), sat_sub/sat_add/sat_mul are uint8 saturating ops,
+    max_c takes the per-pixel maximum across channels, and the scale step
+    is skipped when threshold = 255.
+    For l = (255, 255, 255): result = sat_mul(max_c(~image), 255 / threshold).
 
     Args:
-        image (np.ndarray): 图像数组，形状 (height, width, channel)。
-        color (tuple): 目标 RGB 颜色。
-        threshold (int): 颜色容差，0 表示完全相同，值越大越宽松。
+        image (np.ndarray): 图像数组。
+        color (tuple): RGB 颜色。
+        threshold (int): 相似度阈值，255 表示完全相同，值越低越宽松。
         count (int): 像素计数阈值。
 
     Returns:
-        bool: 匹配像素数超过 count 返回 True。
+        bool: 相似像素数超过 count 返回 True。
     """
-    mask = color_mask(image, color, threshold=threshold)
+    mask = color_similarity_2d(image, color=color)
+    cv2.inRange(mask, threshold, 255, dst=mask)
     sum_ = cv2.countNonZero(mask)
     return sum_ > count
+
 
 
 def color_mask(image, color, threshold=30):

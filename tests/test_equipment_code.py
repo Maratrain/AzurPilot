@@ -1,6 +1,7 @@
 """装备码输入确认流程的回归测试。"""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 from module.equipment.assets import EQUIPMENT_CODE_ENTER
@@ -16,6 +17,7 @@ class TestEquipmentCodePreviewWait(unittest.TestCase):
 
     def test_loaded_preview_exits_without_clicking_visible_confirm(self):
         handler = self._handler()
+        handler.config = SimpleNamespace(Emulator_ControlMethod='MaaTouch')
         handler.loop = Mock(return_value=iter([None]))
         handler.appear_then_click = Mock()
         handler.is_code_preview_loaded = Mock(return_value=True)
@@ -26,6 +28,7 @@ class TestEquipmentCodePreviewWait(unittest.TestCase):
 
     def test_confirm_is_clicked_until_preview_loads(self):
         handler = self._handler()
+        handler.config = SimpleNamespace(Emulator_ControlMethod='MaaTouch')
         handler.loop = Mock(return_value=iter([None, None]))
         handler.appear_then_click = Mock(return_value=True)
         handler.is_code_preview_loaded = Mock(side_effect=[False, True])
@@ -38,6 +41,7 @@ class TestEquipmentCodePreviewWait(unittest.TestCase):
 
     def test_unknown_preview_times_out(self):
         handler = self._handler()
+        handler.config = SimpleNamespace(Emulator_ControlMethod='MaaTouch')
         handler.loop = Mock(return_value=iter([None, None]))
         handler.appear_then_click = Mock(return_value=False)
         handler.is_code_preview_loaded = Mock(return_value=False)

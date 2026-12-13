@@ -224,22 +224,30 @@ class Button(Resource):
         return region, (left, top)
 
     def _match_region_templates(self, templates, image, origin, similarity, page_check=False):
-        """沿用 GIF 帧顺序，未命中时也保留最后一次匹配的偏移。"""
+        """沿用 GIF 帧顺序；任一帧未命中时不写入偏移，保持按钮点击区域干净。
+
+        约定（2026-10 大世界黄币越界点击事故）：_button_offset 只能由成功的
+        模板匹配写入，失败匹配一律清理偏移，避免残留偏移平移后续点击坐标。
+        """
         if not self.is_gif:
             sim, point = self._match_static(templates, image, similarity if page_check else None)
-            if point is None:
+            if point is None or not sim > similarity:
                 self.clear_offset()
                 return False
         else:
             if not templates:
+                self.clear_offset()
                 return False
             for template in templates:
                 res = cv2.matchTemplate(template, image, cv2.TM_CCOEFF_NORMED)
                 _, sim, _, point = cv2.minMaxLoc(res)
                 if sim > similarity:
                     break
+            else:
+                self.clear_offset()
+                return False
         self._button_offset = area_offset(self._button, (origin[0] + point[0], origin[1] + point[1]))
-        return sim > similarity
+        return True
 
     @staticmethod
     def _rgb_sum(image):

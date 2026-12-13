@@ -9,20 +9,14 @@ import re
 import subprocess
 import threading
 import time
-from functools import wraps
 from ctypes import wintypes
+from functools import wraps
+
+import psutil
 
 from deploy.Windows.utils import DataProcessInfo
 from module.base.decorator import run_once
-from module.base.runtime_params import (
-    EMULATOR_START_DIALOG_CHECK_INTERVAL,
-    EMULATOR_START_PROGRESS_INTERVAL,
-    MUMU12_DEEP_WAIT_TIMEOUT,
-    MUMU12_STATE_POLL_INTERVAL,
-    MUMU12_STOP_WAIT_TIMEOUT,
-)
 from module.base.timer import Timer
-from module.config.utils import read_run_param
 from module.device.connection_attr import ConnectionAttr
 from module.device.platform.platform_base import PlatformBase
 from module.device.platform.emulator_windows import Emulator, EmulatorInstance, EmulatorManager, run_modavd
@@ -41,17 +35,23 @@ class EmulatorUnknown(Exception):
 # 注意：实测也出现过「第一次等满 180 秒没上线、重来一次 14 秒就起来」的情况，
 # 所以缩短首轮会多付一次「关掉重来」的代价——这是拿响应速度换的，可以接受。
 EMULATOR_START_WATCH_TIMEOUTS = (60, 90, 120, 180, 300)
-# 启动监视间隔常量集中在 module/base/runtime_params.py（设备域），
-# 可调参数走 WebUI「运行参数」页（RunParams.Device）。
+# 启动监视期间打印进度的间隔（秒）。监视最长可达 480 秒且期间日志是静默的，
+# 不打印进度的话，用户无法判断 ALAS 是在耐心等待还是已经卡死。
+EMULATOR_START_PROGRESS_INTERVAL = 30
+# 启动监视期间检查 MuMu 错误对话框的间隔（秒）。枚举窗口开销较大，不每次循环都做。
+EMULATOR_START_DIALOG_CHECK_INTERVAL = 2
 
-MUMU12_MAIN_START_TIMEOUT = 20
-
-# MuMu12 启动失败后可清理的僵死进程名（小写）。
-# 启动请求可能卡在已有的 MuMuNxMain.exe，重试时可清理后重新拉起。
-MUMU12_RESIDUE_PROCESS_NAMES = (
-    'mumuplayer.exe', 'mumunxmain.exe', 'mumumanager.exe',
-    'nemuplayer.exe', 'nemuheadless.exe',
-)
+# 多开安全约束：MuMu12 的 MuMuNxMain.exe / MuMuPlayer.exe 是 GUI 单例主程序，
+# 承载全部实例的窗口，MuMuManager.exe 是共享管理工具。按进程名强杀这些共享
+# 进程会把其它实例（含用户手动多开）的窗口一并关掉，表现为"MuMu 整个退出"。
+# 因此对 MuMu12 的一切停止/清理动作都只针对单个实例（MuMuManager api -v <id>），
+# 按进程名杀共享进程仅允许出现在深度重启（MUMU12_DEEP_PROCESS_NAMES，
+# 用户显式启用「连续重启失败后的逃生口」时）。
+# 查询 MuMu12 实例状态的轮询间隔（秒）。同时用作无法查询状态时的兜底等待，
+# 与旧版"等待2秒让进程状态稳定"保持一致。
+MUMU12_STATE_POLL_INTERVAL = 2
+# 确认 MuMu12 实例真正关闭的最长等待（秒）。
+MUMU12_STOP_WAIT_TIMEOUT = 60
 
 # 深度重启时结束的全部 MuMu 进程名（小写）。
 # 定位：设备较差时「连续重启都起不来」的最后一招，把实例、后台服务、虚拟机
@@ -62,6 +62,8 @@ MUMU12_DEEP_PROCESS_NAMES = (
     'mumuplayerservice.exe', 'mumuvmmheadless.exe', 'mumuvmmsvc.exe',
     'nemuplayer.exe', 'nemuheadless.exe',
 )
+# 深度重启后等待全部 MuMu 进程退出的最长秒数（实测 5 秒内就干净了，留足余量）。
+MUMU12_DEEP_WAIT_TIMEOUT = 30
 
 
 def run_mumu_manager(exe, args, timeout=15):
@@ -78,10 +80,12 @@ def run_mumu_manager(exe, args, timeout=15):
     Returns:
         str: 命令的标准输出；执行失败返回空字符串。
     """
-    command = [Emulator.single_to_console(exe), *args.split()]
+    manager = Emulator.single_to_console(exe).replace('\\', '/')
+    command = f'"{manager}" {args}'
     try:
         result = subprocess.run(
             command,
+            shell=True,
             timeout=timeout,
             close_fds=True,
             creationflags=subprocess.CREATE_NO_WINDOW,
@@ -305,7 +309,7 @@ class PlatformWindows(PlatformBase, EmulatorManager):
 
         if wait:
             # 同步执行，等待命令完成
-            # 用于需要读取命令退出码的场景（如 MuMu12 的 shutdown）
+            # 用于需要确保命令执行完毕的场景（如MuMu12的shutdown_player）
             try:
                 result = subprocess.run(
                     command,
@@ -323,13 +327,13 @@ class PlatformWindows(PlatformBase, EmulatorManager):
             # 短命 cmd 断开进程树关系；启动器的 Job 归属需要另外显式脱离。
             # 仅在启动器声明允许时请求 breakaway，旧 Job 不允许此标志会拒绝启动。
             creationflags = subprocess.CREATE_NO_WINDOW
-            if os.environ.get('AP_LAUNCHER_JOB_BREAKAWAY') == '1':
+            if os.environ.get('ALAS_LAUNCHER_JOB_BREAKAWAY') == '1':
                 creationflags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
             # 模拟器不是 ALAS worker，不能继承退出清理标记或 WebUI 信任密钥。
             environment = {
                 key: value for key, value in os.environ.items()
                 if key.upper() not in {
-                    'AP_LAUNCHER_PID', 'AP_LAUNCHER_JOB_BREAKAWAY', 'AP_WEBUI_TRUST_SECRET',
+                    'ALAS_LAUNCHER_PID', 'ALAS_LAUNCHER_JOB_BREAKAWAY', 'ALAS_WEBUI_TRUST_SECRET',
                 }
             }
             proc = subprocess.Popen(
@@ -357,10 +361,6 @@ class PlatformWindows(PlatformBase, EmulatorManager):
         Returns:
             int: 已终止的进程数量
         """
-        # Import psutil on demand, it costs about 11ms and is only used here,
-        # keeping it out of the startup path of the device stack
-        import psutil
-
         count = 0
 
         for proc in psutil.process_iter():
@@ -371,90 +371,6 @@ class PlatformWindows(PlatformBase, EmulatorManager):
                 count += 1
 
         return count
-
-    def _mumu12_prepare_launcher(self, exe: str, index: int) -> bool:
-        """新版 MuMu 冷启动时通过桌面 Shell 拉起主进程，等待控制接口可用。"""
-        if os.path.basename(exe).lower() != 'mumunxmain.exe':
-            return True
-
-        def info_source():
-            entry = (self._mumu12_instances(exe) or {}).get(str(index))
-            return entry.get('info_source') if isinstance(entry, dict) else None
-
-        # info_source=local 表示 MuMuManager 只能读到本地实例数据，尚未连上主进程。
-        if info_source() != 'local':
-            return True
-
-        logger.info('[设备-Windows] 正在后台启动 MuMu 主程序')
-        # 让 Explorer 用桌面快捷方式的工作目录和参数启动，并请求隐藏主窗口。
-        # 实测直接从当前进程启动 CLI 会因主进程初始化失败而返回 -503。
-        script = r'''
-$ErrorActionPreference = 'Stop'
-$shell = New-Object -ComObject Shell.Application
-$desktopHandle = 0
-# SWC_DESKTOP = 8, SWFO_NEEDDISPATCH = 1
-$desktop = $shell.Windows().FindWindowSW(0, 0, 8, [ref]$desktopHandle, 1)
-if (-not $desktop) { throw 'Windows desktop shell is unavailable' }
-$exe = $env:AP_MUMU_LAUNCHER_PATH
-$desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path -LiteralPath $exe), 'open', 0)
-'''
-        try:
-            subprocess.run(
-                ['powershell.exe', '-NoProfile', '-NonInteractive', '-STA', '-Command', script],
-                env={**os.environ, 'AP_MUMU_LAUNCHER_PATH': os.path.normpath(exe)},
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                capture_output=True,
-                text=True,
-                errors='replace',
-                timeout=10,
-                check=True,
-            )
-        except (OSError, subprocess.CalledProcessError) as e:
-            detail = str(e) if isinstance(e, OSError) else f'退出码 {e.returncode}'
-            if isinstance(e, subprocess.CalledProcessError) and e.stderr:
-                detail = e.stderr.strip().split('\n', 1)[0] or detail
-            logger.warning(f'[设备-Windows] 桌面 Shell 启动 MuMu 失败，交由 MuMuManager 启动: {detail}')
-            return True
-        except subprocess.TimeoutExpired:
-            # Shell 可能已经提交启动请求，继续用实例信息确认主进程状态。
-            logger.warning('[设备-Windows] 桌面 Shell 启动命令超时，等待 MuMu 控制接口')
-
-        deadline = time.monotonic() + MUMU12_MAIN_START_TIMEOUT
-        while time.monotonic() < deadline:
-            if info_source() == 'rpc':
-                return True
-            time.sleep(1)
-        logger.warning('[设备-Windows] MuMu 主程序未能就绪，跳过本次实例启动')
-        return False
-
-    def _mumu12_control(self, instance: EmulatorInstance, action: str) -> bool:
-        """通过 MuMuManager 启停指定实例，兼容早期的 api 命令。"""
-        index = instance.MuMuPlayer12_id
-        if index is None:
-            logger.error(f'[设备-Windows] 无法从名称 {instance.name} 获取 MuMu 实例索引')
-            return False
-
-        exe = instance.emulator.path
-        manager = Emulator.single_to_console(exe)
-        # 检查子命令是否受支持，避免用另一条启停命令重试已提交的请求。
-        help_text = run_mumu_manager(exe, 'control --help')
-        legacy = not re.search(rf'^\s*{action}\s', help_text, re.MULTILINE)
-        if legacy:
-            command = f'"{manager}" api -v {index} {action}_player'
-        else:
-            command = f'"{manager}" control -v {index} {action}'
-
-        if action == 'launch':
-            if not legacy and not self._mumu12_prepare_launcher(exe, index):
-                return False
-            self.execute(command)
-            return True
-
-        result = self.execute(command, wait=True, timeout=30)
-        if result is None:
-            return False
-        # 旧版 shutdown_player 对已停止的实例返回 -2（player not running）。
-        return result.returncode == 0 or (legacy and result.returncode in (-2, 0xFFFFFFFE))
 
     def _emulator_start(self, instance: EmulatorInstance):
         """
@@ -474,10 +390,21 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
             # NemuPlayer.exe -m nemu-12.0-x64-default
             self.execute(f'"{exe}" -m {instance.name}')
         elif instance == Emulator.MuMuPlayer12:
-            return self._mumu12_control(instance, 'launch')
+            # MuMuManager.exe api -v 0 launch_player
+            # Launch via MuMuManager instead of MuMuPlayer.exe/MuMuNxMain.exe.
+            # MuMuNxMain.exe is a GUI singleton, if two instances get launched at the same time,
+            # the second launch request is handed over to a MuMuNxMain.exe that is still initializing
+            # and gets silently dropped, while MuMuManager queues requests in backend service.
+            if instance.MuMuPlayer12_id is None:
+                # 实例号未知时禁止发命令：无效的 -v 会被 MuMuManager 回退到
+                # 实例 0，可能把别人的实例拉起来
+                raise EmulatorUnknown(
+                    f'无法从实例名称解析 MuMu12 实例号，拒绝启动: {instance.name}'
+                )
+            self.execute(f'"{Emulator.single_to_console(exe)}" api -v {instance.MuMuPlayer12_id} launch_player')
         elif instance == Emulator.LDPlayer14 or instance == Emulator.LDPlayer9:
             # ldconsole.exe launch --index 0 --mini
-            # 雷电9及以上版本支持 `--mini` 启动为最小化窗口，`--hide` 启动为无前端窗口
+            # LDPlayer above 9 has `--mini` to start as minimized window, `--hide` to start with no frontend window
             self.execute(f'"{Emulator.single_to_console(exe)}" launch --index {instance.LDPlayer_id} --mini')
         elif instance == Emulator.LDPlayerFamily:
             # ldconsole.exe launch --index 0
@@ -539,7 +466,22 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
                 rf')'
             )
         elif instance == Emulator.MuMuPlayer12:
-            return self._mumu12_control(instance, 'shutdown')
+            # MuMuManager.exe api -v 1 shutdown_player
+            # 使用同步执行等待关闭完成，避免异步执行导致的实例查找失败
+            if instance.MuMuPlayer12_id is None:
+                # 实例号未知时禁止发命令：无效的 -v 会被 MuMuManager 回退到
+                # 实例 0，导致关掉别人的实例而不是本实例
+                logger.warning(
+                    f'[设备-Windows] 无法从名称 {instance.name} 获取MuMu实例索引，'
+                    f'跳过关闭以避免误伤其它实例'
+                )
+                return
+            logger.info('[设备-Windows] MuMuPlayer12 关闭: 使用同步执行')
+            self.execute(
+                f'"{Emulator.single_to_console(exe)}" api -v {instance.MuMuPlayer12_id} shutdown_player',
+                wait=True,
+                timeout=30
+            )
         elif instance == Emulator.LDPlayerFamily:
             # ldconsole.exe quit --index 0
             self.execute(f'"{Emulator.single_to_console(exe)}" quit --index {instance.LDPlayer_id}')
@@ -578,7 +520,8 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
             bool: 是否成功
         """
         try:
-            return func(self.emulator_instance) is not False
+            func(self.emulator_instance)
+            return True
         except OSError as e:
             msg = str(e)
             # OSError: [WinError 740] 请求的操作需要提升。
@@ -622,73 +565,43 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
             return {str(data['index']): data}
         return data
 
-    def _mumu12_other_instance_running(self, exe, index):
-        """判断除本实例外是否还有其他 MuMu 实例正在运行。
+    def _ensure_mumu12_instance_stopped(self, exe, index):
+        """确保本实例的进程已退出，仍在运行时补发关闭命令。
 
-        多开时各实例共用启动器、后台服务等进程，按进程名清理会误伤正在
-        运行的其它实例，因此只有确认没有别的实例在跑时才允许这么做。
-
-        Args:
-            exe (str): MuMu 主程序路径。
-            index (int | None): 本实例的实例号。
-
-        Returns:
-            bool | None: True/False 为判定结果；None 表示无法判定（查询失败）。
-        """
-        info = self._mumu12_instances(exe)
-        if info is None:
-            return None
-        for key, entry in info.items():
-            if str(key) == str(index):
-                continue
-            if isinstance(entry, dict) and entry.get('is_process_started'):
-                return True
-        return False
-
-    def _clean_mumu12_residue(self, exe, index):
-        """清理 MuMu12 的僵死进程，为重新启动做准备。
-
-        多开安全：MuMu 各实例共用启动器与后台服务进程，按进程名清理会误伤
-        正在运行的其它实例。因此先查询实例状态，只有确认没有别的实例在跑
-        时才按名字清理；无法判定时同样不清理——宁可少清理，不可误杀。
+        多开安全：MuMu 各实例共用主程序进程（见文件头多开安全约束），
+        按进程名清理会误伤正在运行的其它实例。因此这里只针对本实例操作：
+        查询实例状态，进程仍在时补发一次 shutdown_player；
+        共享主程序一律不动，整个 MuMu 都僵死的情况由深度重启兜底。
 
         Args:
             exe (str): MuMu 主程序路径。
             index (int | None): 本实例的实例号。
         """
-        others = self._mumu12_other_instance_running(exe, index)
-        if others is None:
-            logger.info('[设备-Windows] 无法确认其它 MuMu 实例状态，跳过按进程名清理')
-            return
-        if others:
-            logger.info(
-                '[设备-Windows] 检测到其它 MuMu 实例正在运行，'
-                '跳过按进程名清理（避免误伤多开）'
+        if index is None:
+            logger.warning(
+                '[设备-Windows] MuMuPlayer12 实例号未知，跳过停止前确认，'
+                '交由启动监视与下一轮重试兜底'
             )
             return
-
-        import psutil
-
-        has_mumu_process = False
-        for proc in psutil.process_iter(['name', 'cmdline']):
-            try:
-                name = proc.info['name'] or ''
-                if name.lower() in MUMU12_RESIDUE_PROCESS_NAMES:
-                    has_mumu_process = True
-                    logger.warning(f'[设备-Windows] 检测到MuMu残留进程: {name} (PID={proc.pid})')
-                    proc.kill()
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                pass
-        if has_mumu_process:
-            # 不在这里固定 sleep：调用方紧接着会用 _mumu12_wait_stopped
-            # 轮询确认实例真的没了，比盲等更准也更快
-            logger.info('[设备-Windows] MuMuPlayer12: 已终止残留进程，等待实例释放')
+        info = self._mumu12_instances(exe)
+        if info is None:
+            # 查询不可用（旧版 MuMu / 命令失败）：交给 _mumu12_wait_stopped 处理
+            return
+        entry = info.get(str(index))
+        if not (isinstance(entry, dict) and entry.get('is_process_started')):
+            return
+        logger.warning(
+            f'[设备-Windows] MuMuPlayer12 实例 {index} 进程仍在运行，补发关闭命令'
+        )
+        self.execute(
+            f'"{Emulator.single_to_console(exe)}" api -v {index} shutdown_player',
+            wait=True,
+            timeout=30
+        )
 
     @staticmethod
     def _mumu_deep_processes_alive():
         """检查深度重启名单里是否还有 MuMu 进程存活。"""
-        import psutil
-
         for proc in psutil.process_iter(['name']):
             try:
                 if (proc.info['name'] or '').lower() in MUMU12_DEEP_PROCESS_NAMES:
@@ -700,7 +613,7 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
     def _deep_clean_mumu12(self, exe):
         """深度重启：结束 MuMu 的全部进程，让 MuMu 从零开始。
 
-        与 _clean_mumu12_residue 的区别：
+        与常规停止（_ensure_mumu12_instance_stopped，只针对单个实例）的区别：
 
         1. 不检查多开——用户显式开启深度重启，即表示接受「其它实例会被一并
            中断」，日志会写清楚结束掉了什么，便于事后确认发生了什么；
@@ -715,16 +628,9 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
         Returns:
             bool: True 表示名单里的 MuMu 进程都已退出。
         """
-        # 先礼貌关闭全部实例，让 MuMu 自己释放一遍再动手。
-        # 这一步失败（MuMuManager 不可用等）不影响后续按进程名清理，
-        # 深度重启本身是最后手段，不能因为它的一部分失败就把恢复流程打断。
+        # 先礼貌关闭全部实例，让 MuMu 自己释放一遍再动手
         manager = Emulator.single_to_console(exe).replace('\\', '/')
-        try:
-            self.execute(f'"{manager}" control -v all shutdown', wait=True, timeout=60)
-        except Exception as e:
-            logger.warning(f'[设备-Windows] 深度重启：关闭全部实例失败，继续清理进程: {e}')
-
-        import psutil
+        self.execute(f'"{manager}" control -v all shutdown', wait=True, timeout=60)
 
         killed = 0
         for proc in psutil.process_iter(['name']):
@@ -738,9 +644,7 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
                 pass
         logger.info(f'[设备-Windows] 深度重启：已结束 MuMu 全部进程（{killed} 个）')
 
-        deep_wait = read_run_param(
-            self.config, 'Device_Mumu12DeepWaitTimeout', MUMU12_DEEP_WAIT_TIMEOUT, 10, 120)
-        deadline = time.monotonic() + deep_wait
+        deadline = time.monotonic() + MUMU12_DEEP_WAIT_TIMEOUT
         while time.monotonic() < deadline:
             if not self._mumu_deep_processes_alive():
                 logger.info('[设备-Windows] 深度重启：MuMu 进程已全部退出')
@@ -748,7 +652,7 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
             time.sleep(1)
         logger.warning(
             f'[设备-Windows] 深度重启：仍有 MuMu 进程未退出'
-            f'（已等 {deep_wait} 秒，继续启动流程）'
+            f'（已等 {MUMU12_DEEP_WAIT_TIMEOUT} 秒，继续启动流程）'
         )
         return False
 
@@ -770,16 +674,12 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
         """
         if index is None:
             return True
-        stop_wait = read_run_param(
-            self.config, 'Device_Mumu12StopWaitTimeout', MUMU12_STOP_WAIT_TIMEOUT, 10, 300)
-        poll_interval = read_run_param(
-            self.config, 'Device_Mumu12StatePollInterval', MUMU12_STATE_POLL_INTERVAL, 1, 30)
-        deadline = time.monotonic() + stop_wait
+        deadline = time.monotonic() + MUMU12_STOP_WAIT_TIMEOUT
         while 1:
             info = self._mumu12_instances(exe)
             if info is None:
                 # 查询不可用（旧版 MuMu / 命令失败）：保持旧行为，短暂等待即可
-                time.sleep(poll_interval)
+                time.sleep(MUMU12_STATE_POLL_INTERVAL)
                 return True
             entry = info.get(str(index))
             if not isinstance(entry, dict) or not entry.get('is_process_started'):
@@ -788,10 +688,10 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
             if time.monotonic() >= deadline:
                 logger.warning(
                     f'[设备-Windows] MuMuPlayer12 实例 {index} 在 '
-                    f'{stop_wait} 秒内仍未关闭，跳过本次启动'
+                    f'{MUMU12_STOP_WAIT_TIMEOUT} 秒内仍未关闭，继续启动流程'
                 )
                 return False
-            time.sleep(poll_interval)
+            time.sleep(MUMU12_STATE_POLL_INTERVAL)
 
     def _get_emulator_window(self):
         """定位当前实例的窗口；查询失败或归属不明确时跳过窗口操作。"""
@@ -856,8 +756,6 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
         else:
             return 0
 
-        import psutil
-
         path = os.path.normcase(os.path.abspath(exe))
         pids = []
         for proc in psutil.process_iter(['exe', 'cmdline']):
@@ -918,12 +816,8 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
 
         interval = Timer(0.5).start()
         timeout_timer = Timer(timeout).start()
-        progress = Timer(read_run_param(
-            self.config, 'Device_EmulatorStartProgressInterval',
-            EMULATOR_START_PROGRESS_INTERVAL, 10, 300)).start()
-        dialog_check = Timer(read_run_param(
-            self.config, 'Device_EmulatorStartDialogCheckInterval',
-            EMULATOR_START_DIALOG_CHECK_INTERVAL, 1, 30)).start()
+        progress = Timer(EMULATOR_START_PROGRESS_INTERVAL).start()
+        dialog_check = Timer(EMULATOR_START_DIALOG_CHECK_INTERVAL).start()
         while 1:
             interval.wait()
             interval.reset()
@@ -1038,36 +932,49 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
             min(max(failures, 0), len(EMULATOR_START_WATCH_TIMEOUTS) - 1)
         ]
 
-        stopped = self._emulator_function_wrapper(self._emulator_stop)
-        instance = self.__dict__.get('emulator_instance')
-        if instance is not None and instance.type == Emulator.MuMuPlayer12:
-            index = instance.MuMuPlayer12_id
-            exe = instance.emulator.path
-            if index is None:
-                return False
+        # 检查是否为 MuMuPlayer12，添加实例查找失败的处理逻辑
+        emulator_type = getattr(self.config, 'EmulatorInfo_Emulator', '')
+        is_mumu12 = emulator_type == 'MuMuPlayer12' or (
+            hasattr(self, '_emulator_instance') and
+            self._emulator_instance and
+            self._emulator_instance.type == 'MuMuPlayer12'
+        )
+
+        # 先停止（MuMu12 已使用同步执行确保关闭完成）
+        if not self._emulator_function_wrapper(self._emulator_stop):
+            return False
+
+        # MuMu12: 清场并确认实例真的停下来了再启动
+        if is_mumu12:
+            index = self.emulator_instance.MuMuPlayer12_id
+            exe = self.emulator_instance.emulator.path
             if deep:
                 # 深度重启：结束 MuMu 全部进程（不检查多开）
                 self._deep_clean_mumu12(exe)
-            elif failures > 0:
-                # 恢复失败后才清理僵死进程。正常关闭保留共享启动器，避免反复弹出主界面。
-                self._clean_mumu12_residue(exe, index)
-            elif not stopped:
-                return False
-            # shutdown 是异步的，关闭尚未完成时 MuMu 可能丢弃启动请求。
-            if not self._mumu12_wait_stopped(exe, index):
-                return False
-        elif not stopped:
-            return False
+            else:
+                # 本实例进程仍在时补发关闭命令（按实例操作，不碰共享主程序）
+                self._ensure_mumu12_instance_stopped(exe, index)
+            # shutdown 是异步的，必须确认实例真的停了再启动，
+            # 否则启动请求会被吞掉（命令报成功、实例起不来）
+            self._mumu12_wait_stopped(exe, index)
 
         # 再启动
         if not self._emulator_function_wrapper(self._emulator_start):
             logger.error('[设备-Windows] 启动模拟器命令失败')
             return False
 
-        if instance is not None and instance.type == Emulator.ModAVD:
+        is_modavd = emulator_type == 'ModAVD' or (
+            hasattr(self, '_emulator_instance') and
+            self._emulator_instance and
+            self._emulator_instance.type == 'ModAVD'
+        )
+        if is_modavd:
             # start 同步等待 Android 完成开机。游戏包检测由 Connection 在连接后执行。
             try:
-                return self.adb_connect() and self._wait_device_appear(instance.serial)
+                serial = self.emulator_instance.serial
+                if self.adb_connect() and self._wait_device_appear(serial):
+                    return True
+                return False
             except EmulatorNotRunningError as exc:
                 logger.warning(f'[设备-Windows] ModAVD 开机后 ADB 未连接: {exc}')
                 return False
@@ -1093,12 +1000,16 @@ $desktop.Document.Application.ShellExecute($exe, '--from-shortcut', (Split-Path 
             if self._emulator_function_wrapper(self._emulator_stop):
                 # 成功
                 return True
-            instance = self.__dict__.get('emulator_instance')
-            if instance is not None and instance.type in (Emulator.MuMuPlayer12, Emulator.ModAVD):
-                # 管理器可直接关闭指定实例，无需先拉起模拟器再重试。
-                return False
-            if not self._emulator_function_wrapper(self._emulator_start):
-                return False
+            else:
+                # 停止失败，启动后重试
+                instance = self.__dict__.get('emulator_instance')
+                if instance is not None and instance.type in (Emulator.MuMuPlayer12, Emulator.ModAVD):
+                    # 管理器可直接关闭指定实例，无需先拉起模拟器再重试。
+                    return False
+                if self._emulator_function_wrapper(self._emulator_start):
+                    continue
+                else:
+                    return False
 
         logger.error('[设备-Windows] 尝试3次停止模拟器失败，已停止')
         return False
