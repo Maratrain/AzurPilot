@@ -1,18 +1,14 @@
 """设备截图模块。
 
 管理所有截图捕获后端（ADB、ADB_nc、uiautomator2、aScreenCap、DroidCast、
-scrcpy、nemu_ipc、ldopengl），提供截图、分辨率校验、黑屏检测、截图保存等功能。
-包含后台编码线程，用于将图像序列化并通过 Base64 供 WebUI 实时渲染预览。
+scrcpy、nemu_ipc、ldopengl、modavd），提供截图、分辨率校验、黑屏检测、截图保存等功能。
+统一入口将已有截图投递至被动预览通道，编码由运行服务后台线程完成。
 """
 import os
 import time
 from collections import deque
 from PIL import Image
-# 此文件定义了截图处理逻辑。
-# 管理各种截图捕获方式，并包含后台编码线程用于将图像序列化并通过 Base64 供 WebUI 实时渲染预览。
-import base64
-import threading
-import queue as _queue
+from module.runtime.preview import publish
 
 import cv2
 import numpy as np
@@ -22,16 +18,18 @@ from module.base.timer import Timer
 from module.base.utils import get_color, image_size, limit_in, save_image, set_template_match_non_native_720p
 from module.config.time_source import now as current_time
 from module.device.method.adb import Adb
+from module.device.method.azurpilot_android import AzurPilotAndroid
 from module.device.method.ascreencap import AScreenCap
 from module.device.method.droidcast import DroidCast
 from module.device.method.ldopengl import LDOpenGL
+from module.device.method.modavd import ModAVD
 from module.device.method.nemu_ipc import NemuIpc
 from module.device.method.scrcpy import Scrcpy
 from module.device.method.wsa import WSA
 from module.exception import RequestHumanTakeover, ScriptError
 from module.logger import logger
 
-class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
+class Screenshot(AzurPilotAndroid, Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL, ModAVD):
     """设备截图管理器。
 
     通过多重继承组合所有截图后端，根据用户配置的 Emulator_ScreenshotMethod
@@ -63,6 +61,7 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
                 值为对应的截图方法。
         """
         return {
+            'azurpilot_android': self.screenshot_azurpilot_android,
             'ADB': self.screenshot_adb,
             'ADB_nc': self.screenshot_adb_nc,
             'uiautomator2': self.screenshot_uiautomator2,
@@ -73,6 +72,7 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
             'scrcpy': self.screenshot_scrcpy,
             'nemu_ipc': self.screenshot_nemu_ipc,
             'ldopengl': self.screenshot_ldopengl,
+            'modavd': self.screenshot_modavd,
         }
 
     @cached_property
@@ -84,6 +84,31 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
         """
         return ''
 
+    @property
+    def screenshot_backend(self):
+        """返回当前截图和连续扫描共用的截图方式名称。"""
+        method = self.screenshot_method_override or self.config.Emulator_ScreenshotMethod
+        if method not in self.screenshot_methods:
+            raise ScriptError(f'截图方式 {method} 尚未初始化或未注册')
+        return method
+
+    def capture_frame(self):
+        """按当前配置抓取一帧画面，并统一转为游戏识别所需的 1280×720 横屏图像。"""
+        image = self.screenshot_methods[self.screenshot_backend]()
+        width, height = image_size(image)
+        set_template_match_non_native_720p(width != 1280 or height != 720, resolution=(width, height))
+        if width < height:
+            self.get_orientation()
+            image = self._handle_orientated_image(image)
+            width, height = image_size(image)
+        if width >= height and (width != 1280 or height != 720):
+            image = self.resize_screenshot_to_720p(image)
+        elif width < height:
+            self._screen_size_checked = False
+        if self.config.Emulator_ScreenshotDedithering:
+            cv2.fastNlMeansDenoising(image, image, h=17, templateWindowSize=1, searchWindowSize=2)
+        return image
+
     def screenshot(self):
         """截取屏幕截图。
 
@@ -94,23 +119,7 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
         self._screenshot_interval.reset()
 
         for _ in range(2):
-            if self.screenshot_method_override:
-                method = self.screenshot_method_override
-            else:
-                method = self.config.Emulator_ScreenshotMethod
-            method = self.screenshot_methods.get(method, self.screenshot_adb)
-
-            self.image = method()
-
-            width, height = image_size(self.image)
-            set_template_match_non_native_720p(width != 1280 or height != 720, resolution=(width, height))
-            if width != 1280 or height != 720:
-                self.image = self.resize_screenshot_to_720p(self.image)
-
-            if self.config.Emulator_ScreenshotDedithering:
-                # 此操作大约需要 40-60ms
-                cv2.fastNlMeansDenoising(self.image, self.image, h=17, templateWindowSize=1, searchWindowSize=2)
-            self.image = self._handle_orientated_image(self.image)
+            self.image = self.capture_frame()
 
             if self.config.Error_SaveError:
                 self.screenshot_deque.append({'time': current_time(), 'image': self.image})
@@ -120,6 +129,7 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
             else:
                 continue
 
+        publish(self.image)
         return self.image
 
     @staticmethod
@@ -128,6 +138,12 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
 
         已在 MuMu 模拟器的 1600x900、1920x1080、2560x1440 和 3840x2160 分辨率下测试。
         使用三次下采样并配合轻度高斯模糊混合，最接近原生 720p 效果。
+
+        Args:
+            image (np.ndarray): 待缩放的原始截图图像。
+
+        Returns:
+            np.ndarray: 缩放并混合后的 1280x720 图像。
         """
         image = cv2.resize(image, (1280, 720), interpolation=cv2.INTER_CUBIC)
         blur = cv2.GaussianBlur(image, (0, 0), sigmaX=1.0, sigmaY=1.0)
@@ -151,17 +167,15 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
         Returns:
             处理后的图像。
         """
-        width, height = image_size(self.image)
-        if width == 1280 and height == 720:
+        width, height = image_size(image)
+        if width >= height:
             return image
 
-        # 仅在非 1280x720 时旋转截图
-        if self.orientation == 0:
+        # 只有四分之一圈的方向信息才能将纵图可靠地纠正为横图。
+        if self.orientation in (0, 2):
             pass
         elif self.orientation == 1:
             image = cv2.rotate(image, cv2.ROTATE_90_COUNTERCLOCKWISE)
-        elif self.orientation == 2:
-            image = cv2.rotate(image, cv2.ROTATE_180)
         elif self.orientation == 3:
             image = cv2.rotate(image, cv2.ROTATE_90_CLOCKWISE)
         else:
@@ -242,7 +256,7 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
                 logger.warning(f'[设备-截图] Optimization.ScreenshotInterval {origin} 修正为 {interval}')
                 self.config.Optimization_ScreenshotInterval = interval
             # 允许 nemu_ipc 使用更低的默认值
-            if self.config.Emulator_ScreenshotMethod in ['nemu_ipc', 'ldopengl']:
+            if self.config.Emulator_ScreenshotMethod in ['nemu_ipc', 'ldopengl', 'modavd']:
                 interval = limit_in(origin, 0.001, 0.2)
         elif interval == 'combat':
             origin = self.config.Optimization_CombatScreenshotInterval
@@ -288,44 +302,39 @@ class Screenshot(Adb, WSA, DroidCast, AScreenCap, Scrcpy, NemuIpc, LDOpenGL):
         """检查屏幕分辨率是否为 1280x720。
 
         调用前需先截取截图。
+
+        Returns:
+            bool: 尺寸符合要求或处于可兼容状态返回 True，需要重试返回 False。
+
+        Raises:
+            RequestHumanTakeover: 当分辨率不受支持时抛出。
         """
         if self._screen_size_checked:
             return True
 
-        orientated = False
-        for _ in range(2):
-            # 检查屏幕分辨率
-            width, height = image_size(self.image)
-            logger.attr('屏幕分辨率', f'{width}x{height}')
-            if width == 1280 and height == 720:
-                self._screen_size_checked = True
-                return True
-            elif not orientated and (width == 720 and height == 1280):
-                logger.info('[设备-截图] 收到方向截图，处理中')
-                self.get_orientation()
-                self.image = self._handle_orientated_image(self.image)
-                orientated = True
-                width, height = image_size(self.image)
-                if width == 720 and height == 1280:
-                    logger.info('[设备-截图] 无法处理方向截图，暂时继续')
-                    return True
-                else:
-                    continue
-            elif self.config.Emulator_Serial == 'wsa-0':
-                self.display_resize_wsa(0)
-                return False
-            elif hasattr(self, 'app_is_running') and not self.app_is_running():
-                logger.warning('[设备-截图] 收到方向截图，游戏未运行')
-                return True
-            else:
-                logger.error_context(
-                    title='设备分辨率不受支持',
-                    reason=f'当前截图分辨率为 {width}x{height}，项目只支持 1280x720。',
-                    impact='无法可靠识别游戏界面，任务将停止。',
-                    action='将模拟器和游戏窗口调整为 1280x720 后重新连接设备。',
-                    level=50,
-                )
-                raise RequestHumanTakeover
+        width, height = image_size(self.image)
+        logger.attr('屏幕分辨率', f'{width}x{height}')
+        if width == 1280 and height == 720:
+            self._screen_size_checked = True
+            return True
+        elif width < height:
+            logger.info('[设备-截图] 无法处理方向截图，暂时继续')
+            return True
+        elif self.config.Emulator_Serial == 'wsa-0':
+            self.display_resize_wsa(0)
+            return False
+        elif hasattr(self, 'app_is_running') and not self.app_is_running():
+            logger.warning('[设备-截图] 收到方向截图，游戏未运行')
+            return True
+        else:
+            logger.error_context(
+                title='设备分辨率不受支持',
+                reason=f'当前截图分辨率为 {width}x{height}，项目只支持 1280x720。',
+                impact='无法可靠识别游戏界面，任务将停止。',
+                action='将模拟器和游戏窗口调整为 1280x720 后重新连接设备。',
+                level=50,
+            )
+            raise RequestHumanTakeover
 
     def check_screen_black(self):
         """检查截图是否为纯黑色（模拟器异常或设备锁屏）。

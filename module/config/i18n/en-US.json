@@ -624,7 +624,9 @@
       "DroidCast": "DroidCast",
       "DroidCast_raw": "DroidCast_raw",
       "nemu_ipc": "nemu_ipc",
-      "ldopengl": "ldopengl"
+      "ldopengl": "ldopengl",
+      "modavd": "ModAVD (shared memory)",
+      "azurpilot_android": "AzurPilot Android virtual display"
     },
     "ControlMethod": {
       "name": "Emulator Control Method",
@@ -672,6 +674,7 @@
       "MuMuPlayer": "MuMu Player",
       "MuMuPlayerX": "MuMu Player X",
       "MuMuPlayer12": "MuMu Player 12",
+      "ModAVD": "ModAVD",
       "MEmuPlayer": "MEmu Player",
       "BlueStacksAir": "BlueStacks Air",
       "MuMuPro": "MuMu Pro",
@@ -683,7 +686,7 @@
     },
     "path": {
       "name": "Emulator Installation Path",
-      "help": ""
+      "help": "For ModAVD, enter the installation folder or the path to ModAVD.exe. Use the ADB address of the target instance as the serial."
     },
     "EnableRemoteSSH": {
       "name": "Enable Remote SSH Management",

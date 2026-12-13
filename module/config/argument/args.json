@@ -339,7 +339,9 @@
           "DroidCast",
           "DroidCast_raw",
           "nemu_ipc",
-          "ldopengl"
+          "ldopengl",
+          "modavd",
+          "azurpilot_android"
         ]
       },
       "ControlMethod": {
@@ -389,6 +391,7 @@
           "MuMuPlayer",
           "MuMuPlayerX",
           "MuMuPlayer12",
+          "ModAVD",
           "MEmuPlayer",
           "BlueStacksAir",
           "MuMuPro",

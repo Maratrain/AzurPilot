@@ -119,6 +119,8 @@ Emulator:
         DroidCast_raw,
         nemu_ipc,
         ldopengl,
+        modavd,
+        azurpilot_android,
       ]
   ControlMethod:
     value: MaaTouch
@@ -148,6 +150,7 @@ EmulatorInfo:
         MuMuPlayer,
         MuMuPlayerX,
         MuMuPlayer12,
+        ModAVD,
         MEmuPlayer,
         BlueStacksAir,
         MuMuPro,
