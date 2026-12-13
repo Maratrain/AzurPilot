@@ -19,6 +19,7 @@ from module.os.assets import GLOBE_GOTO_MAP
 from module.os_handler.assets import *
 from module.base.button import Button
 from module.os_handler.enemy_searching import EnemySearchingHandler
+from module.os_handler.resource_state import FARMING_TASKS, effective_task
 from module.statistics.azurstats import DropImage
 from module.ui.assets import BACK_ARROW
 from module.ui.switch import Switch
@@ -537,6 +538,7 @@ class MapEventHandler(EnemySearchingHandler):
         Returns:
             bool: 是否点击了选项。
         """
+        fast_farming = effective_task(self.config) in FARMING_TASKS
         if self.match_template_color(AUTO_SEARCH_OS_MAP_OPTION_OFF, offset=(5, 120)):
             if self.info_bar_count() >= 2:
                 self.device.screenshot_interval_set()
