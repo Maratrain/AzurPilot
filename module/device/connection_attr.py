@@ -477,7 +477,7 @@ class ConnectionAttr:
         """
         if self.modavd_instance:
             return self.modavd_instance.adb_exe
-        from module.runtime.setting import State
+        from module.webui.setting import State
 
         # 统一使用绝对路径检查，避免相对路径导致的 CWD 问题
         # deploy.yaml 中的路径是相对于项目根目录的

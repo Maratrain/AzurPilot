@@ -8,7 +8,6 @@ import os
 import time
 from collections import deque
 from PIL import Image
-from module.runtime.preview import publish
 
 import cv2
 import numpy as np
@@ -128,8 +127,6 @@ class Screenshot(AzurPilotAndroid, Adb, WSA, DroidCast, AScreenCap, Scrcpy, Nemu
                 break
             else:
                 continue
-
-        publish(self.image)
         return self.image
 
     @staticmethod

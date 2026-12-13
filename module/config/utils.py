@@ -738,3 +738,30 @@ def is_good_gpu():
 
 if __name__ == '__main__':
     get_os_reset_remain()
+
+def read_run_param(config, attr, default, minimum=None, maximum=None):
+    """读取「运行参数」页（RunParams）的参数值，非法时回退默认值。
+
+    Args:
+        config: AzurLaneConfig 实例。
+        attr (str): 绑定属性名，如 `Watchdog_CheckInterval`。
+        default: 读取失败、类型非法时的回退值。
+        minimum: 合法下限（闭区间），越界时取下限并告警。
+        maximum: 合法上限（闭区间），越界时取上限并告警。
+
+    Returns:
+        float: 参数值。
+    """
+    try:
+        value = float(getattr(config, attr, default))
+    except (TypeError, ValueError):
+        logger.warning(f'运行参数 {attr} 类型非法，回退默认值 {default}')
+        return default
+    if minimum is not None and value < minimum:
+        logger.warning(f'运行参数 {attr}={value} 低于下限 {minimum}，取下限')
+        return minimum
+    if maximum is not None and value > maximum:
+        logger.warning(f'运行参数 {attr}={value} 高于上限 {maximum}，取上限')
+        return maximum
+    return value
+
