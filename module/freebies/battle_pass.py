@@ -6,6 +6,8 @@ from module.base.timer import Timer
 from module.base.utils import get_color
 from module.combat.combat import Combat
 from module.freebies.assets import *
+from module.gacha.assets import NEW_SHIP_LAUNCHED_CHECK
+from module.handler.assets import NEW_SHIP_DISMISS_POINT, NEW_SHIP_SKIP
 from module.logger import logger
 from module.ui.assets import BATTLE_PASS_CHECK, REWARD_GOTO_BATTLE_PASS
 from module.ui.page import page_reward
@@ -41,6 +43,33 @@ class BattlePass(Combat, UI):
 
     def handle_battle_pass_popup(self):
         return self.appear_then_click(PURCHASE_POPUP, offset=(20, 20), interval=2)
+
+    def _battle_pass_handle_new_ship_popup(self):
+        """
+        处理通行证奖励领出结晶后可能弹出的新 META 舰船入手演出。
+
+        通行证等级奖励含 META 结晶，结晶集齐解锁新 META 舰船时，领完
+        GET_ITEMS 会接着弹出全屏入手演出页（2026-12-15 00:04 凯尔圣·META
+        实测）。该页面盖住通行证页且无右上角 SKIP，右下角只有「重复获得
+        提示」开关，handle_get_ship() 的 GET_SHIP 模板（深色遮罩版）认不出，
+        循环空转到 GameStuckError。
+
+        处理方式与 reward/gacha/handover 的同款兜底一致：先尝试右上角
+        SKIP（半透明底条，similarity 放宽兜住立绘渐变），再认右下角
+        「重复获得提示」开关，命中后点击页面中央推进/关闭入手演出
+        （debut 页任意点击均可推进，中央立绘区无按钮）。
+
+        Returns:
+            bool: 是否处理了新船入手画面，调用方应重新截图。
+        """
+        if self.appear_then_click(NEW_SHIP_SKIP, offset=(20, 20), interval=2, similarity=0.75):
+            return True
+
+        if self.appear(NEW_SHIP_LAUNCHED_CHECK, offset=(20, 20), interval=2):
+            self.device.click(NEW_SHIP_DISMISS_POINT)
+            return True
+
+        return False
 
     def battle_pass_enter(self):
         """
@@ -107,6 +136,10 @@ class BattlePass(Combat, UI):
                 confirm_timer.reset()
                 continue
             if self.handle_get_ship():
+                received = True
+                confirm_timer.reset()
+                continue
+            if self._battle_pass_handle_new_ship_popup():
                 received = True
                 confirm_timer.reset()
                 continue
