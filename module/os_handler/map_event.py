@@ -577,12 +577,14 @@ class MapEventHandler(EnemySearchingHandler):
                         self.get_interval_timer(button, interval=click_interval, renew=True).reset()
                     self._os_auto_search_enable_budget_clear()
                     return False
-            elif fast_farming:
-                # 剧情可能透出地图按钮，先处理剧情；回到地图后才重试开启自律。
+            else:
+                # 剧情对话是模态弹窗，会吞掉对地图按钮的点击，任何任务都需要先处理剧情；
+                # 隐秘海域清障等普通路径同样会遇到（2026-12-14 隐秘海域 45 秒点击无生效事故）。
                 if self.appear(STORY_SKIP_3, offset=(20, 20)):
                     self._os_auto_search_enable_budget_clear()
                     return False
-                if not self.is_in_map():
+                # 仅快速刷图任务要求回到地图后再开启自律，普通任务保持原重试行为。
+                if fast_farming and not self.is_in_map():
                     self._os_auto_search_enable_budget_clear()
                     return False
             if self.match_template_color(AUTO_SEARCH_OS_MAP_OPTION_OFF,
