@@ -550,6 +550,7 @@ class MapEventHandler(EnemySearchingHandler):
                 self.os_auto_search_quit(drop=drop)
                 raise CampaignEnd
         if self.appear(AUTO_SEARCH_REWARD, offset=(50, 50)):
+            self._os_auto_search_enable_budget_clear()
             self.device.screenshot_interval_set()
             if self.os_auto_search_quit(drop=drop):
                 # 当前地图没有更多物品
