@@ -542,11 +542,13 @@ class MapEventHandler(EnemySearchingHandler):
         if self.match_template_color(AUTO_SEARCH_OS_MAP_OPTION_OFF, offset=(5, 120)):
             if self.info_bar_count() >= 2:
                 self.device.screenshot_interval_set()
+                self._os_auto_search_enable_budget_clear()
                 self.os_auto_search_quit(drop=drop)
                 raise CampaignEnd
         if self.match_template_color(AUTO_SEARCH_OS_MAP_OPTION_OFF_DISABLED, offset=(5, 120)):
             if self.info_bar_count() >= 2:
                 self.device.screenshot_interval_set()
+                self._os_auto_search_enable_budget_clear()
                 self.os_auto_search_quit(drop=drop)
                 raise CampaignEnd
         if self.appear(AUTO_SEARCH_REWARD, offset=(50, 50)):

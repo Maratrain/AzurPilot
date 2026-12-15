@@ -972,6 +972,11 @@ class OSMap(OSFleet, Map, GlobeCamera, StorageHandler, StrategicSearchHandler):
         """
         logger.hr("大世界自动搜索", level=2)
         self.on_auto_search_battle_count_reset()
+        # 每轮自动搜索重新开始时清零开启自律的重试预算。
+        # 预算计时器挂在实例上且按真实时间计数：上一张地图的搜索若通过
+        # CampaignEnd 路径退出，预算可能残留；进入下一张地图后的首次开启
+        # 点击会立即误判为「45 秒点击未生效」（2026-12-15 05:05 隐秘海域事故）。
+        self._os_auto_search_enable_budget_clear()
         unlock_checked = False
         unlock_check_timer = Timer(5, count=10).start()
         self.ash_popup_canceled = False
