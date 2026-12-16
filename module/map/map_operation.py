@@ -394,6 +394,11 @@ class MapOperation(MysteryHandler, FleetPreparation, Retirement, FastForwardHand
 
                 # 退役
                 if self.handle_retirement():
+                    # 退役返回后可能切换了战役模式（入口按钮样式不同），需要重新定位关卡入口
+                    refresh = getattr(self, "refresh_entrance_after_retirement", None)
+                    if refresh is not None:
+                        button = refresh(button)
+                        self.stage_entrance = button
                     continue
 
                 # 使用数据密钥

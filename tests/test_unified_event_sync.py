@@ -25,8 +25,10 @@ from module.config.config_updater import (
 )
 
 CN_PACKAGE = 'bilibili-azurlane-arialos-cn'
-# cn 服当前开启的多活动自选复刻批次中的一个
-CURRENT_EVENT = 'event_20240815_cn'
+# cn 服当前当期活动（随 config_updater 活动窗口更新）
+CURRENT_EVENT = 'event_20261216_cn'
+# 上一期活动（仍在 Readme 注册，用于构造多活动候选场景）
+PREVIOUS_EVENT = 'event_20261022_cn'
 
 UNIFIED_TASKS = (
     'Event', 'Event2', 'Event3', 'EventA', 'EventB', 'EventC', 'EventD', 'EventSp',
@@ -132,7 +134,7 @@ class UnifiedEventFallbackTests(unittest.TestCase):
     def test_first_upgrade_keeps_existing_event(self):
         """首次升级：UnifiedEvent 为 campaign_main（旧配置无该字段），
         保留用户已选的当期活动作为统一活动。"""
-        kept = 'event_20250814_cn'  # cn 服自选复刻批次中的一个
+        kept = CURRENT_EVENT
         data = make_data(Event=kept)
         new = self.updater.config_update(data)
         unified = new['EventGeneral']['EventGeneral']['UnifiedEvent']
@@ -154,18 +156,26 @@ class UnifiedEventFallbackTests(unittest.TestCase):
 
     def test_synced_event_follows_unified_when_expired(self):
         """任务活动过期时优先跟随统一活动，而非候选列表第一项。"""
-        latest = unified_event_options(make_data(), self.updater.args)[0]
-        older = 'event_20240815_cn'
-        if older == latest:
-            self.skipTest('统一活动候选第一项即为该活动，无法构造差异场景')
-        data = make_data(
-            unified=older,
-            Event='event_20200521_cn',  # 已结束，触发刷新
-        )
-        new = self.updater.config_update(data)
-        self.assertEqual(new['Event']['Campaign']['Event'], older)
-        self.assertEqual(
-            new['EventGeneral']['EventGeneral']['UnifiedEvent'], older)
+        # 用 mock 构造多活动候选的稳定场景，不随真实活动窗口漂移
+        import copy
+
+        args = copy.deepcopy(self.updater.args)
+        both_events = [CURRENT_EVENT, PREVIOUS_EVENT]
+        args['EventGeneral']['EventGeneral']['UnifiedEvent']['option_cn'] = both_events
+        args['Event']['Campaign']['Event']['option_cn'] = both_events
+        original_args = self.updater.args
+        self.updater.args = args
+        try:
+            data = make_data(
+                unified=PREVIOUS_EVENT,
+                Event='event_20200521_cn',  # 已结束，触发刷新
+            )
+            new = self.updater.config_update(data)
+            self.assertEqual(new['Event']['Campaign']['Event'], PREVIOUS_EVENT)
+            self.assertEqual(
+                new['EventGeneral']['EventGeneral']['UnifiedEvent'], PREVIOUS_EVENT)
+        finally:
+            self.updater.args = original_args
 
 
 if __name__ == '__main__':
