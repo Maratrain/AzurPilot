@@ -560,6 +560,14 @@ class AutoSearchCombat(MapOperation, Combat, CampaignStatus):
             if self.is_in_auto_search_menu() or self._handle_auto_search_menu_missing():
                 raise CampaignEnd
 
+            # 结算中弹出的「船坞已满」弹窗没有任何其他处理器会认（如打捞到新船时），
+            # 不处理会空转到 GameStuckError。同过图阶段的兜底：由退役流程清理船坞，
+            # 清理完重新开启自动搜索，等待游戏自己再次进入战斗
+            if self.handle_retirement():
+                self.map_offensive_auto_search()
+                self._auto_search_status_confirm = False
+                continue
+
             # Withdraw
             if self._withdraw:
                 # 先处理战斗结算界面（D评价、经验信息、获得舰船等），

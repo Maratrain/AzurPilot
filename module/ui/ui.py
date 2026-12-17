@@ -489,11 +489,23 @@ class UI(InfoHandler):
                     self.device.click(button)
                 retry.reset()
 
-    def ui_back(self, check_button, appear_button=None, offset=(30, 30), retry_wait=10, skip_first_screenshot=False):
+    def ui_back(self, check_button, appear_button=None, offset=(30, 30), retry_wait=10, skip_first_screenshot=False,
+                additional=None):
+        """点击返回按钮并等待目标画面出现。
+
+        Args:
+            check_button (Button | callable): 用于确认返回成功的检测按钮或回调。
+            appear_button (Button | callable | None): 点击前需先出现的按钮。
+            offset (tuple): 匹配偏移量。
+            retry_wait (int | float): 重试等待秒数。
+            skip_first_screenshot (bool): 是否跳过首帧截图。
+            additional (callable | None): 额外的弹窗处理回调。
+        """
         return self.ui_click(
             click_button=BACK_ARROW,
             check_button=check_button,
             appear_button=appear_button,
+            additional=additional,
             offset=offset,
             retry_wait=retry_wait,
             skip_first_screenshot=skip_first_screenshot,
